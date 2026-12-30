@@ -1,0 +1,71 @@
+{
+  "name": "meetmind",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Local-first desktop AI meeting recorder, offline transcriber, and summarizer for macOS (Electron + Native Capture Helper)",
+  "homepage": "https://github.com/happiness0223/MeetMind",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/happiness0223/MeetMind.git"
+  },
+  "license": "MIT",
+  "author": "Huang Chengcheng",
+  "keywords": [
+    "meeting",
+    "recorder",
+    "transcription",
+    "local-first",
+    "electron",
+    "macos",
+    "sensevoice",
+    "speaker-diarization",
+    "llm",
+    "ai-notes"
+  ],
+  "type": "module",
+  "main": "./out/main/index.js",
+  "scripts": {
+    "postinstall": "node scripts/ensure-dev-env.mjs --electron-only",
+    "ensure:env": "node scripts/ensure-dev-env.mjs",
+    "predev": "node scripts/ensure-dev-env.mjs",
+    "dev": "electron-vite dev",
+    "build": "electron-vite build",
+    "prepreview": "node scripts/ensure-dev-env.mjs",
+    "preview": "electron-vite preview",
+    "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "build:macos-helper": "swift build -c release --package-path native/macos-helper && node scripts/ensure-dev-env.mjs --stage-macos-helper",
+    "pack:dir": "pnpm build && electron-builder --dir",
+    "pack:mac": "pnpm build && pnpm build:macos-helper && electron-builder --mac --dir",
+    "pack:mac:lite": "pnpm build && pnpm build:macos-helper && MEETMIND_BUILD_VARIANT=lite electron-builder --mac --dir --config electron-builder.lite.yml",
+    "dist:mac": "pnpm build && pnpm build:macos-helper && electron-builder --mac dmg",
+    "dist:mac:lite": "pnpm build && pnpm build:macos-helper && MEETMIND_BUILD_VARIANT=lite electron-builder --mac dmg --config electron-builder.lite.yml",
+    "dist:win": "pnpm build && electron-builder --win nsis"
+  },
+  "dependencies": {
+    "better-sqlite3": "^13.2.0",
+    "lucide-react": "^1.96.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "react-markdown": "^10.1.0",
+    "sherpa-onnx-node": "^2.0.4",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "^9.6.0",
+    "@types/node": "^24.19.5",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.4.0",
+    "electron": "^45.8.2",
+    "electron-builder": "^26.18.0",
+    "electron-vite": "^6.0.0",
+    "typescript": "^5.9.3",
+    "vite": "^8.4.6",
+    "vitest": "^5.1.2"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  }
+}

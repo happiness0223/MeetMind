@@ -1,0 +1,582 @@
+/* ===== DSH-Faithful Unified Centered Settings Modal ===== */
+
+.settings-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: var(--backdrop-dim);
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  z-index: 150;
+}
+
+.settings-modal {
+  width: min(820px, calc(100vw - 48px));
+  height: min(660px, 88vh);
+  border-radius: 14px;
+  background: var(--surface);
+  box-shadow: var(--shadow-lg);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  animation: mm-modal-in 150ms cubic-bezier(0.2, 0.9, 0.25, 1);
+}
+
+/* Modal header (no dividing line, clean airy top) */
+.settings-modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 16px 20px 8px 24px;
+  flex-shrink: 0;
+}
+
+.settings-modal-title {
+  font-size: 15.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.settings-modal-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.settings-modal-close {
+  width: 28px;
+  height: 28px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-muted);
+  display: grid;
+  place-items: center;
+  transition: background-color 110ms ease, color 110ms ease;
+}
+
+.settings-modal-close:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+/* Unified surface body — NO vertical divider between nav & content */
+.settings-modal-body {
+  display: grid;
+  grid-template-columns: 186px minmax(0, 1fr);
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.settings-modal-nav {
+  padding: 10px 10px 20px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  overflow-y: auto;
+}
+
+.settings-nav-item {
+  width: 100%;
+  height: 36px;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 0 11px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 13.5px;
+  font-weight: 500;
+  text-align: left;
+  transition: background-color 100ms ease, color 100ms ease;
+}
+
+.settings-nav-item:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+.settings-nav-item.is-active {
+  background: var(--surface-muted);
+  color: var(--text);
+}
+
+.settings-nav-label {
+  flex: 1;
+  white-space: nowrap;
+}
+
+.settings-modal-content {
+  overflow-y: auto;
+  padding: 8px 32px 36px 20px;
+  min-width: 0;
+}
+
+/* Flat hairline layout (ZERO box-in-box cards) */
+.flat-section {
+  display: flex;
+  flex-direction: column;
+}
+
+.flat-section + .flat-section {
+  margin-top: 28px;
+}
+
+.flat-section-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text);
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--border);
+}
+
+.flat-section-desc {
+  font-size: 12.5px;
+  color: var(--text-muted);
+  line-height: 1.5;
+  padding: 10px 0 4px;
+}
+
+.flat-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 14px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.flat-row.is-col {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 10px;
+}
+
+.flat-row-main {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1;
+}
+
+.flat-row-title {
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--text);
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.flat-row-desc {
+  font-size: 12.5px;
+  color: var(--text-muted);
+  line-height: 1.45;
+}
+
+.flat-row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+/* Provider Cards (DSH-faithful clean rounded rows + collapsed dashed add trigger) */
+.models-section-head {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 14px;
+}
+
+.models-section-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.models-section-desc {
+  font-size: 12.5px;
+  color: var(--text-muted);
+  line-height: 1.5;
+}
+
+.provider-card-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.provider-card {
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+  transition: border-color 120ms ease;
+}
+
+.provider-card.is-expanded {
+  border-color: var(--border-strong);
+}
+
+.provider-card-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 13px 16px;
+}
+
+.provider-row-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1;
+}
+
+.provider-name {
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--text);
+}
+
+.provider-status-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12.5px;
+  font-weight: 400;
+  white-space: nowrap;
+}
+
+.provider-status-inline.is-ok {
+  color: var(--ok-text);
+}
+
+.provider-status-inline.is-danger {
+  color: var(--danger-text);
+}
+
+.provider-card-expand {
+  padding: 14px 16px 14px;
+  border-top: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.provider-expand-footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.dsh-add-trigger {
+  margin-top: 12px;
+  width: 100%;
+  height: 48px;
+  border: 1px dashed var(--border-strong);
+  border-radius: 12px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 13.5px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.dsh-add-trigger:hover {
+  background: var(--surface-subtle);
+  border-color: var(--text-muted);
+  color: var(--text);
+}
+
+.models-failover-row {
+  margin-top: 16px;
+  border-top: 1px solid var(--border);
+  border-bottom: none;
+  padding-bottom: 4px;
+}
+
+.provider-meta {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.model-flat-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 0;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.model-flat-row:first-child {
+  border-top: none;
+}
+
+.model-flat-name {
+  font-size: 13px;
+  color: var(--text);
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+/* Single Soft-Gray Inline Add Provider Card (exact match to DSH Mac screenshots) */
+.dsh-add-card {
+  margin-top: 12px;
+  padding: 18px;
+  border-radius: 12px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.dsh-model-toggle {
+  border: none;
+  background: transparent;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+
+.dsh-model-toggle:hover {
+  color: var(--text);
+}
+
+.dsh-add-caption {
+  font-size: 12.5px;
+  color: var(--text-muted);
+  line-height: 1.5;
+  margin-top: -4px;
+}
+
+.dsh-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.dsh-model-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.dsh-model-dropzone {
+  min-height: 44px;
+  padding: 10px 12px;
+  border: 1px dashed var(--border-strong);
+  border-radius: 9px;
+  background: var(--surface);
+  font-size: 12.5px;
+  color: var(--text-muted);
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.dsh-model-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.dsh-model-chip.is-selected {
+  background: var(--cta-bg);
+  border-color: transparent;
+  color: var(--cta-text);
+}
+
+.dsh-model-chip-btn {
+  border: none;
+  background: transparent;
+  padding: 0;
+  color: inherit;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+}
+
+.dsh-advanced-toggle {
+  border: none;
+  background: transparent;
+  padding: 4px 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  align-self: flex-start;
+}
+
+.dsh-advanced-toggle:hover {
+  color: var(--text);
+}
+
+.dsh-advanced-body {
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.dsh-card-footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding-top: 4px;
+}
+
+/* Custom Headers Editor */
+.headers-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.header-kv-row {
+  display: grid;
+  grid-template-columns: 1fr 1.3fr auto;
+  gap: 6px;
+  align-items: center;
+}
+
+/* Collapsible diagnostics & live process table */
+.diag-body {
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--surface-subtle);
+  font-size: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  color: var(--text-secondary);
+}
+
+.mm-table-wrap {
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.mm-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.mm-table th,
+.mm-table td {
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+}
+
+.mm-table th {
+  color: var(--text-muted);
+  font-weight: 500;
+  background: var(--surface-subtle);
+}
+
+.mm-table tr:last-child td {
+  border-bottom: none;
+}
+
+/* Template preview */
+.template-preview {
+  margin: 0;
+  padding: 11px 12px;
+  border-radius: 8px;
+  background: var(--surface-subtle);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 220px;
+  overflow-y: auto;
+  color: var(--text-secondary);
+}
+
+/* Flat hairline local offline ASR model rows */
+.local-model-list {
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid var(--border-subtle);
+  margin-top: 2px;
+}
+
+.local-model-row {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 11px 0;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.local-model-row-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.local-model-progress-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.local-model-progress-track {
+  height: 4px;
+  width: 100%;
+  border-radius: 999px;
+  background: var(--border);
+  overflow: hidden;
+}
+
+.local-model-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+  transition: width 160ms ease;
+}
+
+.local-model-progress-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}

@@ -1,0 +1,161 @@
+:root,
+:root[data-theme="light"] {
+  color-scheme: light;
+
+  /* Surface hierarchy (v3 DSH-inspired achromatic grayscale) */
+  --bg-sidebar: #f3f3f5;
+  --bg-sidebar-btn: #ffffff;
+  --bg-sidebar-hover: rgba(0, 0, 0, 0.045);
+  --bg-sidebar-active: #e6e6ea;
+  --bg-canvas: #ffffff;
+  --surface: #ffffff;
+  --surface-subtle: #f7f8fa;
+  --surface-muted: #f1f2f5;
+  --surface-hover: #f2f3f6;
+
+  /* Hairline borders */
+  --border: #e8e9ec;
+  --border-subtle: #f0f1f4;
+  --border-strong: #d5d8df;
+
+  /* Typography */
+  --text: #1f2329;
+  --text-secondary: #4e5969;
+  --text-muted: #86909c;
+  --text-faint: #a8b0bc;
+
+  /* Monochrome Primary CTA */
+  --cta-bg: #18181b;
+  --cta-hover: #27272a;
+  --cta-text: #ffffff;
+
+  /* Minimal Accents (ONLY active tab underline, [mm:ss] links, focus ring) */
+  --accent: #2563eb;
+  --accent-hover: #1d4ed8;
+  --accent-soft: #eff6ff;
+  --accent-border: #bfdbfe;
+  --accent-ring: rgba(37, 99, 235, 0.2);
+
+  /* Native macOS menu selection blue */
+  --macos-select: #007aff;
+
+  /* Semantic Status */
+  --ok: #16a34a;
+  --ok-bg: #f0fdf4;
+  --ok-border: #bbf7d0;
+  --ok-text: #166534;
+
+  --warn: #d97706;
+  --warn-dot: #f59e0b;
+  --warn-bg: #fffbeb;
+  --warn-border: #fde68a;
+  --warn-text: #92400e;
+
+  --danger: #dc2626;
+  --danger-hover: #b91c1c;
+  --danger-bg: #fef2f2;
+  --danger-border: #fecaca;
+  --danger-text: #b91c1c;
+
+  --info: #0284c7;
+  --info-bg: #f0f9ff;
+  --info-border: #bae6fd;
+  --info-text: #075985;
+
+  /* Speaker Palette (muted, refined) */
+  --sp-0: #2563eb;
+  --sp-1: #0f766e;
+  --sp-2: #7c3aed;
+  --sp-3: #c2410c;
+  --sp-4: #be185d;
+  --sp-5: #4338ca;
+  --sp-6: #15803d;
+  --sp-7: #a16207;
+
+  /* Radii */
+  --radius-xs: 5px;
+  --radius-sm: 7px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+  --radius-pill: 999px;
+
+  /* Subtle elevation */
+  --shadow-btn: 0 1px 2px rgba(0, 0, 0, 0.05), 0 0 0 0.5px rgba(0, 0, 0, 0.07);
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.04);
+  --shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.06), 0 1px 2px rgba(0, 0, 0, 0.04);
+  --shadow-md: 0 10px 28px rgba(0, 0, 0, 0.11), 0 2px 8px rgba(0, 0, 0, 0.05);
+  --shadow-lg: 0 24px 64px rgba(0, 0, 0, 0.18), 0 0 0 1px rgba(0, 0, 0, 0.06);
+
+  /* Fonts */
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  --font-mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+
+  /* Layout metrics */
+  --sidebar-width: 244px;
+  --backdrop-dim: rgba(0, 0, 0, 0.22);
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+
+  --bg-sidebar: #17181b;
+  --bg-sidebar-btn: #23252a;
+  --bg-sidebar-hover: rgba(255, 255, 255, 0.06);
+  --bg-sidebar-active: #2a2c32;
+  --bg-canvas: #1e1f23;
+  --surface: #1e1f23;
+  --surface-subtle: #25272d;
+  --surface-muted: #2b2d35;
+  --surface-hover: #2a2c33;
+
+  --border: #2e3138;
+  --border-subtle: #262930;
+  --border-strong: #3e424c;
+
+  --text: #eceef2;
+  --text-secondary: #b4bac6;
+  --text-muted: #858d9d;
+  --text-faint: #636b7a;
+
+  --cta-bg: #f3f4f6;
+  --cta-hover: #ffffff;
+  --cta-text: #18181b;
+
+  --accent: #60a5fa;
+  --accent-hover: #93c5fd;
+  --accent-soft: rgba(96, 165, 250, 0.14);
+  --accent-border: rgba(96, 165, 250, 0.34);
+  --accent-ring: rgba(96, 165, 250, 0.28);
+
+  --macos-select: #0a84ff;
+
+  --ok: #22c55e;
+  --ok-bg: rgba(34, 197, 94, 0.12);
+  --ok-border: rgba(34, 197, 94, 0.28);
+  --ok-text: #4ade80;
+
+  --warn: #f59e0b;
+  --warn-dot: #f59e0b;
+  --warn-bg: rgba(245, 158, 11, 0.12);
+  --warn-border: rgba(245, 158, 11, 0.28);
+  --warn-text: #fbbf24;
+
+  --danger: #ef4444;
+  --danger-hover: #f87171;
+  --danger-bg: rgba(239, 68, 68, 0.13);
+  --danger-border: rgba(239, 68, 68, 0.3);
+  --danger-text: #f87171;
+
+  --info: #38bdf8;
+  --info-bg: rgba(56, 189, 248, 0.12);
+  --info-border: rgba(56, 189, 248, 0.28);
+  --info-text: #7dd3fc;
+
+  --shadow-btn: 0 1px 2px rgba(0, 0, 0, 0.32), 0 0 0 0.5px rgba(255, 255, 255, 0.08);
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.24);
+  --shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.32);
+  --shadow-md: 0 12px 32px rgba(0, 0, 0, 0.45), 0 0 0 1px rgba(255, 255, 255, 0.08);
+  --shadow-lg: 0 28px 72px rgba(0, 0, 0, 0.56), 0 0 0 1px rgba(255, 255, 255, 0.08);
+
+  --backdrop-dim: rgba(0, 0, 0, 0.52);
+}

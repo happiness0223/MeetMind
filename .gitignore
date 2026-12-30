@@ -1,0 +1,42 @@
+# Dependencies & build outputs
+node_modules/
+out/
+dist/
+release/
+*.tsbuildinfo
+
+# Native helper builds
+native/macos-helper/.build/
+native/macos-helper/.swiftpm/
+native/windows-helper/bin/
+native/windows-helper/obj/
+resources/bin/
+resources/models/
+
+# Local data & secrets
+.env
+.env.*
+!.env.example
+示例/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.wav
+*.m4a
+*.mp3
+*.mp4
+*.mov
+*.mkv
+*.flac
+*.aac
+*.ogg
+*.webp
+*.part
+
+# OS & editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.log

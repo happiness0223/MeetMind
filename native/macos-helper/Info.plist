@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key>
+  <string>com.meetmind.desktop</string>
+  <key>CFBundleName</key>
+  <string>MeetMind</string>
+  <key>CFBundleVersion</key>
+  <string>1</string>
+  <key>CFBundleShortVersionString</key>
+  <string>0.1.0</string>
+  <key>LSUIElement</key>
+  <true/>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>MeetMind 需要使用麦克风录制您在会议中的本地语音，用于生成转写与纪要。</string>
+  <key>NSAudioCaptureUsageDescription</key>
+  <string>MeetMind 需要录制系统/会议应用音频，以在纯音频模式下捕获参会者发言并避免不必要的屏幕录制权限弹窗。</string>
+  <key>NSScreenCaptureUsageDescription</key>
+  <string>MeetMind 需要屏幕录制权限以在音视频模式下捕获会议画面并提取关键帧。</string>
+</dict>
+</plist>
