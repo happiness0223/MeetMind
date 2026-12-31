@@ -1900,4 +1900,113 @@ rl.on('line', (line) => {
     await controller.shutdown();
     db.close();
   });
+
+  it('logs unexpected MeetMindHelper exit and recovery outcome to DiagnosticLogger', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'meetmind-helper-exit-log-'));
+    tempDirs.push(dir);
+    const storageRoot = join(dir, 'meetings');
+    const scriptPath = join(dir, 'crash-helper.mjs');
+
+    writeFileSync(
+      scriptPath,
+      `
+import readline from 'node:readline';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+
+const emit = (o) => process.stdout.write(JSON.stringify(o) + '\\n');
+emit({
+  v: 1,
+  type: 'ready',
+  ts: Date.now(),
+  platform: 'macos',
+  osVersion: '15.3.0',
+  capabilities: { processTapAudioOnly: true, processLoopback: false, borderlessWgc: false },
+});
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  const cmd = JSON.parse(line);
+  if (cmd.type === 'start_capture') {
+    mkdirSync(cmd.outputDir, { recursive: true });
+    writeFileSync(join(cmd.outputDir, 'mic.wav'), Buffer.alloc(64, 1));
+    setTimeout(() => process.exit(138), 20);
+  }
+});
+`,
+      'utf8',
+    );
+
+    const logCalls: Array<{ level: string; scope: string; message: string; meta: unknown }> = [];
+    const mockLogger = {
+      info: (scope: string, message: string, meta?: unknown) => {
+        logCalls.push({ level: 'INFO', scope, message, meta });
+      },
+      warn: (scope: string, message: string, meta?: unknown) => {
+        logCalls.push({ level: 'WARN', scope, message, meta });
+      },
+      error: (scope: string, message: string, meta?: unknown) => {
+        logCalls.push({ level: 'ERROR', scope, message, meta });
+      },
+    };
+
+    const db = new DbAdapter(':memory:', SCHEMA_SQL);
+    db.seedBuiltins();
+    const controller = new RecordingController({
+      db,
+      defaultStorageRoot: storageRoot,
+      helperBinaryPath: process.execPath,
+      helperArgs: [scriptPath],
+      sidecar: new CaptureSidecarManager(),
+      platform: 'darwin',
+      pollIntervalMs: 60_000,
+      hostPermissions: {
+        isPackaged: true,
+        tccHostName: 'MeetMind',
+        getMediaAccessStatus: () => 'granted',
+      },
+      logger: mockLogger as unknown as import('../src/main/utils/logger').DiagnosticLogger,
+    });
+
+    await controller.initialize();
+    const startRes = await controller.startManualRecording('audio_only');
+    expect(startRes.ok).toBe(true);
+    const meetingId = db.listMeetings()[0]?.id;
+    expect(meetingId).toBeTruthy();
+
+    for (let attempt = 0; attempt < 40; attempt += 1) {
+      if (
+        logCalls.some(
+          (c) =>
+            c.level === 'WARN' &&
+            (c.message === 'Recovered meeting after unexpected helper exit' ||
+              c.message === 'Finalized meeting after unexpected helper exit'),
+        )
+      ) {
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 25));
+    }
+
+    const exitLog = logCalls.find(
+      (c) => c.level === 'ERROR' && c.scope === 'Capture' && c.message === 'MeetMindHelper exited unexpectedly',
+    );
+    expect(exitLog).toBeTruthy();
+    expect((exitLog?.meta as Record<string, unknown>)?.code).toBe(138);
+    expect((exitLog?.meta as Record<string, unknown>)?.activeMeetingId).toBe(meetingId);
+
+    const recoveryLog = logCalls.find(
+      (c) =>
+        c.level === 'WARN' &&
+        c.scope === 'Capture' &&
+        (c.message === 'Recovered meeting after unexpected helper exit' ||
+          c.message === 'Finalized meeting after unexpected helper exit'),
+    );
+    expect(recoveryLog).toBeTruthy();
+    expect((recoveryLog?.meta as Record<string, unknown>)?.meetingId).toBe(meetingId);
+    expect((recoveryLog?.meta as Record<string, unknown>)?.status).toBe('interrupted_recovered');
+
+    await controller.shutdown();
+    db.close();
+  });
 });

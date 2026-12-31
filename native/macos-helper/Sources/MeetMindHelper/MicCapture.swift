@@ -12,10 +12,31 @@ public final class MicCapture: @unchecked Sendable {
     public typealias WarningHandler = @Sendable (_ code: String, _ message: String) -> Void
     public typealias ErrorHandler = @Sendable (_ code: String, _ message: String, _ recoverable: Bool) -> Void
 
+    /// Reference-backed lock box holding an optional closure outside `OSAllocatedUnfairLock<State>`.
+    /// Storing `@Sendable ([Int16]) -> Void` directly inside `OSAllocatedUnfairLock<SamplesHandler?>`
+    /// triggers a Swift 6.4.4 compiler bug where `withLock { $0 }` reabstracts and writes a newly
+    /// wrapped thunk back into the lock on every audio callback, leaking heap boxes and overflowing
+    /// the tap callback thread stack (~11 min at ~100 ms/callback).
+    private final class SamplesHandlerBox: @unchecked Sendable {
+        private let lock = OSAllocatedUnfairLock()
+        private var handler: SamplesHandler?
+
+        func set(_ newHandler: SamplesHandler?) {
+            lock.withLock {
+                handler = newHandler
+            }
+        }
+
+        func invoke(_ samples: [Int16]) {
+            let current = lock.withLock { handler }
+            current?(samples)
+        }
+    }
+
     private let micQueue = DispatchQueue(label: "com.meetmind.helper.mic", qos: .userInitiated)
     private let resamplerLock = OSAllocatedUnfairLock()
     private let resampler = AudioResampler()
-    private let samplesHandlerLock = OSAllocatedUnfairLock<SamplesHandler?>(initialState: nil)
+    private let samplesHandlerBox = SamplesHandlerBox()
 
     private let io: ProtocolIO
     private var engine: AVAudioEngine?
@@ -43,7 +64,7 @@ public final class MicCapture: @unchecked Sendable {
     ) -> Bool {
         micQueue.sync {
             self.wavWriter = wavWriter
-            self.samplesHandlerLock.withLock { $0 = onSamples }
+            self.samplesHandlerBox.set(onSamples)
             self.onWarning = onWarning
             self.onError = onError
 
@@ -93,7 +114,7 @@ public final class MicCapture: @unchecked Sendable {
 
     /// Updates or clears the secondary samples consumer (e.g. detaching video AudioMixBuffer on switch_mode).
     public func setSamplesHandler(_ handler: SamplesHandler?) {
-        samplesHandlerLock.withLock { $0 = handler }
+        samplesHandlerBox.set(handler)
     }
 
     public func stop() {
@@ -106,7 +127,7 @@ public final class MicCapture: @unchecked Sendable {
             removeDefaultInputListenerLocked()
             teardownEngineLocked()
             wavWriter = nil
-            samplesHandlerLock.withLock { $0 = nil }
+            samplesHandlerBox.set(nil)
             onWarning = nil
             onError = nil
         }
@@ -142,8 +163,7 @@ public final class MicCapture: @unchecked Sendable {
             self.resamplerLock.unlock()
             guard !pcm16.isEmpty else { return }
             writer?.writeSamples(pcm16, nowMonotonicNs: nowNs)
-            let sampleCallback = self.samplesHandlerLock.withLock { $0 }
-            sampleCallback?(pcm16)
+            self.samplesHandlerBox.invoke(pcm16)
         }
 
         let observer = NotificationCenter.default.addObserver(

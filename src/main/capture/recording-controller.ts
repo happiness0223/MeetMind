@@ -1222,6 +1222,14 @@ export class RecordingController {
           this.helperError =
             error ??
             `采集助手已退出 (code=${code ?? 'null'}, signal=${signal ?? 'null'})`;
+          this.logger?.error('Capture', 'MeetMindHelper exited unexpectedly', {
+            code,
+            signal,
+            error: error ?? null,
+            activeMeetingId: this.activeMeetingId,
+            activeCaptureMode: this.activeCaptureMode,
+            durationMs: this.telemetry.durationMs,
+          });
           if (this.activeMeetingId && !this.finalizingPromise) {
             void this.handleUnexpectedHelperExitDuringRecording();
           } else {
@@ -1945,15 +1953,25 @@ export class RecordingController {
         );
         const captureMode =
           staleReport.captureMode ?? this.activeCaptureMode ?? this.settings.defaultCaptureMode;
+        const recoveredDurationMs = Math.max(staleReport.durationMs, elapsed);
         this.db.updateMeetingFinalized(meetingId, {
           status: 'interrupted_recovered',
           endedAt: now,
-          durationMs: Math.max(staleReport.durationMs, elapsed),
+          durationMs: recoveredDurationMs,
           manifestRelPath: staleReport.recoveredTracks.manifestRelPath,
           videoRelPath: staleReport.recoveredTracks.videoRelPath,
           micAudioRelPath: staleReport.recoveredTracks.micAudioRelPath,
           sysAudioRelPath: staleReport.recoveredTracks.sysAudioRelPath,
           echoSuppressionEnabled,
+        });
+        this.logger?.warn('Capture', 'Recovered meeting after unexpected helper exit', {
+          meetingId,
+          status: 'interrupted_recovered',
+          source: 'stale_lock',
+          durationMs: recoveredDurationMs,
+          hasVideo: Boolean(staleReport.recoveredTracks.videoRelPath),
+          hasMicAudio: Boolean(staleReport.recoveredTracks.micAudioRelPath),
+          hasSysAudio: Boolean(staleReport.recoveredTracks.sysAudioRelPath),
         });
         this.emitMeetingFinalizedHook({
           meetingId,
@@ -1985,10 +2003,11 @@ export class RecordingController {
         }
 
         const hasAnyTrack = Boolean(micRel || sysRel || videoRel);
+        const fallbackStatus = hasAnyTrack ? 'interrupted_recovered' : 'failed';
         const echoSuppressionEnabled = this.inferEchoSuppressionFromManifest(manifestRel);
         const captureMode = this.activeCaptureMode ?? this.settings.defaultCaptureMode;
         this.db.updateMeetingFinalized(meetingId, {
-          status: hasAnyTrack ? 'interrupted_recovered' : 'failed',
+          status: fallbackStatus,
           endedAt: now,
           durationMs: elapsed,
           manifestRelPath: manifestRel,
@@ -1996,6 +2015,15 @@ export class RecordingController {
           micAudioRelPath: micRel,
           sysAudioRelPath: sysRel,
           echoSuppressionEnabled,
+        });
+        this.logger?.warn('Capture', 'Finalized meeting after unexpected helper exit', {
+          meetingId,
+          status: fallbackStatus,
+          source: 'track_scan',
+          durationMs: elapsed,
+          hasVideo: Boolean(videoRel),
+          hasMicAudio: Boolean(micRel),
+          hasSysAudio: Boolean(sysRel),
         });
         if (hasAnyTrack) {
           this.emitMeetingFinalizedHook({
