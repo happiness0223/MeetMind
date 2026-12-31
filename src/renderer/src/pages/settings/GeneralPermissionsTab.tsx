@@ -1,6 +1,6 @@
 import { ChevronDown, ChevronRight, RefreshCw } from 'lucide-react';
 import { useState } from 'react';
-import type { PermissionKind } from '@shared/types/capture-protocol';
+import type { PermissionKind, PermissionStateValue } from '@shared/types/capture-protocol';
 import { DEFAULT_RECORDING_SETTINGS } from '@shared/types/detection';
 import { useApp } from '../../context/AppContext';
 import { formatShortcutDisplay } from '../../utils/format';
@@ -130,24 +130,28 @@ export function GeneralPermissionsTab() {
     kind: PermissionKind;
     title: string;
     desc: string;
+    status: PermissionStateValue | undefined;
     granted: boolean;
   }> = [
     {
       kind: 'microphone',
       title: '麦克风',
       desc: '录制本机发言声道',
+      status: permissions?.microphone,
       granted: permissions?.microphone === 'granted',
     },
     {
       kind: 'systemAudio',
       title: '系统音频',
       desc: '录制对方会议声音',
+      status: permissions?.systemAudio,
       granted: permissions?.systemAudio === 'granted',
     },
     {
       kind: 'screenRecording',
       title: '屏幕录制',
       desc: '录制共享画面与提取关键帧',
+      status: permissions?.screenRecording,
       granted: permissions?.screenRecording === 'granted',
     },
   ];
@@ -237,39 +241,62 @@ export function GeneralPermissionsTab() {
             {permRows.map((row) => (
               <div
                 key={row.kind}
-                className="row-between"
                 style={{
                   padding: '9px 0',
                   borderTop: '1px solid var(--border-subtle)',
                 }}
               >
-                <div className="flat-row-main">
-                  <span style={{ fontSize: 13, fontWeight: 500 }}>{row.title}</span>
-                  <span className="small muted">{row.desc}</span>
+                <div className="row-between">
+                  <div className="flat-row-main">
+                    <span style={{ fontSize: 13, fontWeight: 500 }}>{row.title}</span>
+                    <span className="small muted">{row.desc}</span>
+                  </div>
+                  <div className="btn-row">
+                    {row.granted ? (
+                      <span className="small ok-text">已授权</span>
+                    ) : (
+                      <>
+                        {row.status === 'denied' && (
+                          <span className="small" style={{ color: 'var(--warn-text)' }}>
+                            已拒绝
+                          </span>
+                        )}
+                        <Button
+                          variant="secondary"
+                          size="xs"
+                          onClick={() => void handleOpenPermSettings(row.kind)}
+                        >
+                          系统设置
+                        </Button>
+                        <Button
+                          variant="primary"
+                          size="xs"
+                          disabled={busyPerm !== null}
+                          onClick={() => void handleRequestPerm(row.kind)}
+                        >
+                          {busyPerm === row.kind
+                            ? '处理中…'
+                            : row.status === 'denied'
+                              ? '重新授权'
+                              : '请求授权'}
+                        </Button>
+                      </>
+                    )}
+                  </div>
                 </div>
-                <div className="btn-row">
-                  {row.granted ? (
-                    <span className="small ok-text">已授权</span>
-                  ) : (
-                    <>
-                      <Button
-                        variant="secondary"
-                        size="xs"
-                        onClick={() => void handleOpenPermSettings(row.kind)}
-                      >
-                        系统设置
-                      </Button>
-                      <Button
-                        variant="primary"
-                        size="xs"
-                        disabled={busyPerm !== null}
-                        onClick={() => void handleRequestPerm(row.kind)}
-                      >
-                        {busyPerm === row.kind ? '处理中…' : '请求授权'}
-                      </Button>
-                    </>
-                  )}
-                </div>
+                {row.kind === 'screenRecording' && row.status === 'denied' && (
+                  <div
+                    className="small"
+                    style={{
+                      color: 'var(--warn-text)',
+                      marginTop: 4,
+                      lineHeight: 1.45,
+                    }}
+                  >
+                    若系统设置中已勾选（更新或重编后常见），请选中对应应用点「-」移除后重新添加并重启
+                    MeetMind。恢复前会议录制会自动降级为仅音频，避免漏录。
+                  </div>
+                )}
               </div>
             ))}
 
@@ -291,6 +318,14 @@ export function GeneralPermissionsTab() {
                 <div>麦克风：{permissions?.microphone ?? 'unknown'}</div>
                 <div>系统音频：{permissions?.systemAudio ?? 'unknown'}</div>
                 <div>屏幕录制：{permissions?.screenRecording ?? 'unknown'}</div>
+                {permissions?.tccHostName && (
+                  <div>TCC 归属进程：{permissions.tccHostName}</div>
+                )}
+                <div>
+                  宿主 / 助手屏幕权限：{permissions?.hostStatus?.screenRecording ?? 'unknown'} /{' '}
+                  {permissions?.helperStatus?.screenRecording ?? 'unknown'}
+                </div>
+                {permissions?.lastError && <div>权限诊断：{permissions.lastError}</div>}
                 {status?.helperError && <div>异常：{status.helperError}</div>}
                 {logsPath && <div className="truncate">日志：{logsPath}</div>}
               </div>

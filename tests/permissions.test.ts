@@ -96,8 +96,8 @@ describe('mergePermissionStatuses', () => {
     });
   });
 
-  it('marks screenRecording granted if either helper or host reports granted, and attaches lastError', () => {
-    const fromHost = mergePermissionStatuses(
+  it('treats helper screenRecording as authoritative and does not mask missing/denied helper status with hostScreen granted', () => {
+    const hostGrantedHelperUnknown = mergePermissionStatuses(
       {
         microphone: 'not_determined',
         systemAudio: 'not_determined',
@@ -109,13 +109,33 @@ describe('mergePermissionStatuses', () => {
         lastError: 'OSStatus=-50',
       },
     );
-    expect(fromHost.screenRecording).toBe('granted');
-    expect(fromHost.microphone).toBe('denied');
-    expect(fromHost.hostStatus).toEqual({
+    expect(hostGrantedHelperUnknown.screenRecording).toBe('not_determined');
+    expect(hostGrantedHelperUnknown.microphone).toBe('denied');
+    expect(hostGrantedHelperUnknown.hostStatus).toEqual({
       microphone: 'denied',
       screenRecording: 'granted',
     });
-    expect(fromHost.lastError).toBe('OSStatus=-50');
+    expect(hostGrantedHelperUnknown.helperStatus?.screenRecording).toBe('not_determined');
+    expect(hostGrantedHelperUnknown.lastError).toBe('OSStatus=-50');
+
+    const hostGrantedHelperDenied = mergePermissionStatuses(
+      {
+        microphone: 'denied',
+        systemAudio: 'granted',
+        screenRecording: 'denied',
+      },
+      {
+        electronMic: 'granted',
+        electronScreen: 'granted',
+      },
+    );
+    expect(hostGrantedHelperDenied.screenRecording).toBe('denied');
+    expect(hostGrantedHelperDenied.microphone).toBe('denied');
+    expect(hostGrantedHelperDenied.hostStatus).toEqual({
+      microphone: 'granted',
+      screenRecording: 'granted',
+    });
+    expect(hostGrantedHelperDenied.helperStatus?.screenRecording).toBe('denied');
 
     const fromHelper = mergePermissionStatuses(
       {
@@ -995,6 +1015,110 @@ describe('RecordingController ordered permission triggers & diagnostics', () => 
         .readCommands()
         .filter((c) => c.type === 'request_permission' && c.kind === 'microphone'),
     ).toHaveLength(1);
+
+    await controller.shutdown();
+    db.close();
+  });
+
+  it('tracks runtime screen permission denial over stale CGPreflight granted and clears after SCK verification succeeds', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'meetmind-perm-runtime-screen-'));
+    tempDirs.push(dir);
+    const helper = createPermissionMockHelper(dir, {
+      checkPermissions: {
+        microphone: 'granted',
+        systemAudio: 'granted',
+        screenRecording: 'granted',
+      },
+      requestResponses: {
+        screenRecording: {
+          permissions: {
+            microphone: 'granted',
+            systemAudio: 'granted',
+            screenRecording: 'denied',
+          },
+          status: 'denied',
+          prompted: true,
+          needsSystemSettings: true,
+          detail: 'ScreenCaptureKit rejected access (SCStreamErrorUserDeclined)',
+        },
+      },
+    });
+
+    const db = new DbAdapter(':memory:', SCHEMA_SQL);
+    db.seedBuiltins();
+    const openPermissionSettings = vi.fn(async () => ({ opened: true }));
+
+    const controller = new RecordingController({
+      db,
+      defaultStorageRoot: join(dir, 'meetings'),
+      helperBinaryPath: process.execPath,
+      helperArgs: [helper.scriptPath],
+      sidecar: new CaptureSidecarManager(),
+      platform: 'darwin',
+      pollIntervalMs: 60_000,
+      hostPermissions: {
+        isPackaged: true,
+        tccHostName: 'MeetMind',
+        getMediaAccessStatus: () => 'granted',
+        openPermissionSettings,
+      },
+    });
+
+    await controller.initialize();
+
+    // Even when helper checkPermissions still reports stale 'granted' and hostScreen is 'granted',
+    // invoking requestPermission('screenRecording') runs the helper SCK verification probe!
+    const deniedReq = await controller.requestPermission('screenRecording');
+    expect(
+      helper
+        .readCommands()
+        .filter((c) => c.type === 'request_permission' && c.kind === 'screenRecording'),
+    ).toHaveLength(1);
+    expect(deniedReq.permissions.screenRecording).toBe('denied');
+    expect(deniedReq.openedSettings).toBe(true);
+    expect(deniedReq.message).toContain('MeetMind');
+    expect(deniedReq.message).toContain('-');
+
+    // Subsequent getPermissions() keeps screenRecording as 'denied' despite stale helper/host 'granted'.
+    const afterDenied = await controller.getPermissions();
+    expect(afterDenied.screenRecording).toBe('denied');
+    expect(afterDenied.lastError).toContain('SCStreamErrorUserDeclined');
+
+    // Once SCK verification passes again, runtime denial clears cleanly.
+    helper.updateConfig({
+      checkPermissions: {
+        microphone: 'granted',
+        systemAudio: 'granted',
+        screenRecording: 'granted',
+      },
+      requestResponses: {
+        screenRecording: {
+          permissions: {
+            microphone: 'granted',
+            systemAudio: 'granted',
+            screenRecording: 'granted',
+          },
+          status: 'granted',
+          prompted: false,
+          needsSystemSettings: false,
+          detail: 'Screen Recording permission is granted and verified via ScreenCaptureKit.',
+        },
+      },
+    });
+
+    const recoveredReq = await controller.requestPermission('screenRecording');
+    expect(recoveredReq.permissions.screenRecording).toBe('granted');
+    expect(recoveredReq.openedSettings).toBe(false);
+    expect(recoveredReq.needsRestart).toBe(false);
+    expect(
+      helper
+        .readCommands()
+        .filter((c) => c.type === 'request_permission' && c.kind === 'screenRecording'),
+    ).toHaveLength(2);
+
+    const recoveredPerms = await controller.getPermissions();
+    expect(recoveredPerms.screenRecording).toBe('granted');
+    expect(recoveredPerms.lastError).toBeNull();
 
     await controller.shutdown();
     db.close();

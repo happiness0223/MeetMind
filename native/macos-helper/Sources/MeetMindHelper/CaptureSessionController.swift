@@ -235,20 +235,35 @@ public final class CaptureSessionController: @unchecked Sendable {
                 current.screenEngine = nil
                 current.captureMode = "audio_only"
 
-                let tapStarted = self.startProcessTapLocked(
-                    session: current,
-                    onWarning: emitWarning,
-                    onError: emitError
-                )
+                let allowTap = code != "PERMISSION_DENIED_SCREEN" || ProcessProbe.checkPermissions().systemAudio == "granted"
+                let tapStarted = allowTap
+                    ? self.startProcessTapLocked(
+                        session: current,
+                        onWarning: emitWarning,
+                        onError: emitError
+                    )
+                    : false
                 if !tapStarted {
                     current.currentSource = "mic_only"
                 }
                 self.writeSessionLock(session: current)
-                self.io.emit(.warning(
-                    code: code,
-                    message: tapStarted
+                let warningCode: String
+                let warningMessage: String
+                if code == "PERMISSION_DENIED_SCREEN" {
+                    current.recordWarning("screen_permission_fallback_audio_only")
+                    warningCode = "screen_permission_fallback_audio_only"
+                    warningMessage = tapStarted
+                        ? "屏幕录制权限被拒绝（\(message)），已自动降级为仅音频（系统音频 + 麦克风）继续录制以免漏录。如需画面，请在「设置 → 通用与权限」重新授权并重启 MeetMind。"
+                        : "屏幕录制权限被拒绝（\(message)），已自动降级为仅麦克风继续录制以免漏录。如需画面，请在「设置 → 通用与权限」重新授权并重启 MeetMind。"
+                } else {
+                    warningCode = code
+                    warningMessage = tapStarted
                         ? "Screen capture stopped (\(message)); downgraded to audio-only capture."
                         : "Screen capture stopped (\(message)); continuing with microphone only."
+                }
+                self.io.emit(.warning(
+                    code: warningCode,
+                    message: warningMessage
                 ))
                 self.io.emit(.targetChanged(
                     currentSource: current.currentSource,
@@ -261,7 +276,23 @@ public final class CaptureSessionController: @unchecked Sendable {
         // Start system audio / video capture depending on mode.
         var screenEngineForMicMix: ScreenCaptureEngine?
         var abortDueToScreenPermission = false
+        var shouldStartMic = true
+        var pendingFallbackWarning: (code: String, message: String)?
+        var pendingFallbackTargetChange: (source: String, reason: String)?
         if normalizedMode == "video_audio" {
+            let screenStartupCompleted = OSAllocatedUnfairLock(initialState: false)
+            let screenStartError: @Sendable (String, String, Bool) -> Void = { [weak self] code, message, recoverable in
+                guard let self else { return }
+                let started = screenStartupCompleted.withLock { $0 }
+                if started {
+                    emitError(code, message, recoverable)
+                    return
+                }
+                startupErrorTracker.record(code: code, message: message)
+                self.captureQueue.async {
+                    self.activeSession?.recordWarning(code)
+                }
+            }
             let engine = ScreenCaptureEngine(io: io)
             if let sysWriter = session.sysWavWriter,
                let startResult = engine.start(
@@ -272,18 +303,57 @@ public final class CaptureSessionController: @unchecked Sendable {
                    t0MonotonicNs: t0Ns,
                    sysWavWriter: sysWriter,
                    onWarning: emitWarning,
-                   onError: emitError,
+                   onError: screenStartError,
                    onStreamTerminated: onScreenStreamTerminated
                )
             {
+                screenStartupCompleted.withLock { $0 = true }
                 session.screenEngine = engine
                 session.currentSource = startResult.currentSource
                 screenEngineForMicMix = engine
             } else {
                 let primaryErr = startupErrorTracker.primary(defaultCode: "", defaultMessage: "")
                 if primaryErr.code == "PERMISSION_DENIED_SCREEN" {
-                    io.logError("ScreenCaptureEngine denied screen permission; aborting without cascading into Process Tap / Mic TCC prompts.")
-                    abortDueToScreenPermission = true
+                    let perms = ProcessProbe.checkPermissions()
+                    let canStartSystemAudio = perms.systemAudio == "granted"
+                    let canStartMic = perms.microphone == "granted"
+                    if canStartSystemAudio || canStartMic {
+                        io.logError("ScreenCaptureEngine denied screen permission; degrading to audio-only without cascading TCC prompts (systemAudio=\(perms.systemAudio), mic=\(perms.microphone)).")
+                        session.captureMode = "audio_only"
+                        session.recordWarning("PERMISSION_DENIED_SCREEN")
+                        session.recordWarning("screen_permission_fallback_audio_only")
+                        shouldStartMic = canStartMic
+
+                        var tapStarted = false
+                        if canStartSystemAudio {
+                            tapStarted = startProcessTapLocked(
+                                session: session,
+                                onWarning: emitWarning,
+                                onError: emitError
+                            )
+                        }
+                        if !tapStarted {
+                            if let sysWriter = session.sysWavWriter {
+                                sysWriter.finalize()
+                                try? FileManager.default.removeItem(at: sysWriter.fileURL)
+                                session.sysWavWriter = nil
+                            }
+                            session.currentSource = "mic_only"
+                        }
+                        writeSessionLock(session: session)
+                        let fallbackLabel = tapStarted ? "仅音频（系统音频 + 麦克风）" : (canStartMic ? "仅麦克风" : "仅音频")
+                        pendingFallbackWarning = (
+                            code: "screen_permission_fallback_audio_only",
+                            message: "屏幕录制权限被拒绝（\(primaryErr.message)），已自动降级为\(fallbackLabel)继续录制以免漏录。如需画面，请在「设置 → 通用与权限」重新授权并重启 MeetMind。"
+                        )
+                        pendingFallbackTargetChange = (
+                            source: session.currentSource,
+                            reason: tapStarted ? "fallback_to_audio_only" : "fallback_to_mic_only"
+                        )
+                    } else {
+                        io.logError("ScreenCaptureEngine denied screen permission; aborting without cascading into Process Tap / Mic TCC prompts.")
+                        abortDueToScreenPermission = true
+                    }
                 } else {
                     io.logError("ScreenCaptureEngine unavailable; attempting CoreAudio Process Tap fallback for system audio.")
                     session.captureMode = "audio_only"
@@ -293,6 +363,11 @@ public final class CaptureSessionController: @unchecked Sendable {
                         onError: emitError
                     )
                     if !tapStarted {
+                        if let sysWriter = session.sysWavWriter {
+                            sysWriter.finalize()
+                            try? FileManager.default.removeItem(at: sysWriter.fileURL)
+                            session.sysWavWriter = nil
+                        }
                         session.currentSource = "mic_only"
                     }
                     writeSessionLock(session: session)
@@ -311,8 +386,8 @@ public final class CaptureSessionController: @unchecked Sendable {
             )
         }
 
-        // Start local microphone capture (VPIO disabled) unless aborted for missing screen permission.
-        if !abortDueToScreenPermission, let micWriter = session.micWavWriter {
+        // Start local microphone capture (VPIO disabled) unless aborted or mic permission is not granted during screen fallback.
+        if !abortDueToScreenPermission && shouldStartMic, let micWriter = session.micWavWriter {
             let mic = MicCapture(io: io)
             let onMicSamples: MicCapture.SamplesHandler?
             if let mixer = screenEngineForMicMix?.audioMixer {
@@ -337,6 +412,11 @@ public final class CaptureSessionController: @unchecked Sendable {
                 session.micWavWriter = nil
                 writeSessionLock(session: session)
             }
+        } else if !abortDueToScreenPermission && !shouldStartMic, let micWriter = session.micWavWriter {
+            micWriter.finalize()
+            try? FileManager.default.removeItem(at: micWriter.fileURL)
+            session.micWavWriter = nil
+            writeSessionLock(session: session)
         }
 
         // Fail-fast if ZERO capture tracks started (avoid fake-recording empty air with heartbeat timer).
@@ -369,6 +449,20 @@ public final class CaptureSessionController: @unchecked Sendable {
                 reqId: command.reqId
             ))
             return
+        }
+
+        if pendingFallbackWarning != nil || pendingFallbackTargetChange != nil {
+            writeSessionLock(session: session)
+        }
+        if let warning = pendingFallbackWarning {
+            io.emit(.warning(code: warning.code, message: warning.message))
+        }
+        if let targetChange = pendingFallbackTargetChange {
+            io.emit(.targetChanged(
+                currentSource: targetChange.source,
+                reason: targetChange.reason,
+                reqId: nil
+            ))
         }
 
         startHeartbeatTimerLocked(session: session)

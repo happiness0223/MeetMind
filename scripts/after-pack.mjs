@@ -88,6 +88,35 @@ export default async function afterPack(context) {
         }
       }
     }
+
+    const appBundlePath = join(
+      appOutDir,
+      `${context.packager.appInfo.productFilename}.app`,
+    );
+    if (existsSync(appBundlePath)) {
+      const appEntitlementsPath = join(
+        context.packager.projectDir,
+        'build',
+        'entitlements.mac.plist',
+      );
+      const inspectApp = spawnSync('codesign', ['-dv', appBundlePath], { encoding: 'utf8' });
+      const appSignInfo = `${inspectApp.stdout ?? ''}\n${inspectApp.stderr ?? ''}`;
+      const isAppDeveloperIdSigned = /Authority=Developer ID Application:/i.test(appSignInfo);
+      if (!isAppDeveloperIdSigned) {
+        // Sign the outer app bundle only (no --deep) so Electron helper frameworks remain untouched.
+        const appSignArgs = ['--force', '--sign', '-', '--identifier', 'com.meetmind.desktop'];
+        if (isFile(appEntitlementsPath)) {
+          appSignArgs.push('--entitlements', appEntitlementsPath);
+        }
+        appSignArgs.push(appBundlePath);
+        const signedApp = spawnSync('codesign', appSignArgs, { encoding: 'utf8' });
+        if (signedApp.status !== 0) {
+          console.warn(
+            `[afterPack] Warning: ad-hoc codesign for ${appBundlePath} failed: ${(signedApp.stderr ?? '').trim()}`,
+          );
+        }
+      }
+    }
   }
 
   if (isFile(ffmpegPath)) {

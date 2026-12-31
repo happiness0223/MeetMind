@@ -614,9 +614,11 @@ export interface MergePermissionHostContext {
  * `hostStatus`, `helperStatus`, `isPackaged`, `tccHostName`, and `lastError` diagnostics.
  *
  * IMPORTANT (macOS Screen Recording):
- * `systemPreferences.getMediaAccessStatus('screen')` has NO `'not-determined'` state on macOS —
- * it returns `'denied'` whenever Screen Recording has not yet been granted. Therefore we NEVER
- * lock `screenRecording` to `'denied'` merely because `hostScreen === 'denied'`.
+ * - `MeetMindHelper` is the actual process invoking ScreenCaptureKit, so `helperStatus.screenRecording`
+ *   is authoritative. Never let `hostScreen === 'granted'` mask a missing/denied helper status.
+ * - `systemPreferences.getMediaAccessStatus('screen')` has NO `'not-determined'` state on macOS —
+ *   it returns `'denied'` whenever Screen Recording has not yet been granted. Therefore we NEVER
+ *   lock `screenRecording` to `'denied'` merely because `hostScreen === 'denied'`.
  */
 export function mergePermissionStatuses(
   helperStatus: PermissionStatus,
@@ -640,17 +642,18 @@ export function mergePermissionStatuses(
   }
 
   let microphone = helperStatus.microphone;
-  if (helperStatus.microphone === 'granted' || hostMic === 'granted') {
+  if (helperStatus.microphone === 'denied') {
+    microphone = 'denied';
+  } else if (helperStatus.microphone === 'granted' || hostMic === 'granted') {
     microphone = 'granted';
-  } else if (helperStatus.microphone === 'denied' || hostMic === 'denied') {
+  } else if (hostMic === 'denied') {
     microphone = 'denied';
   }
 
-  // Never downgrade `screenRecording` to `'denied'` merely because `hostScreen === 'denied'`.
-  let screenRecording = helperStatus.screenRecording;
-  if (helperStatus.screenRecording === 'granted' || hostScreen === 'granted') {
-    screenRecording = 'granted';
-  }
+  // `MeetMindHelper` performs ScreenCaptureKit capture, so its status is authoritative.
+  // Never let `hostScreen === 'granted'` mask helper `'not_determined' | 'denied' | 'unsupported'`,
+  // and never downgrade to `'denied'` merely because `hostScreen === 'denied'`.
+  const screenRecording = helperStatus.screenRecording;
 
   const resolvedHostStatus =
     Object.keys(normalizedHostStatus).length > 0

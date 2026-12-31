@@ -31,7 +31,13 @@ public enum ProcessProbe {
         var verifiedByCapture: Bool = false
     }
 
+    private struct ScreenRecordingPermissionState: Sendable {
+        var observedStatus: String? // "granted" | "denied"
+        var lastError: String?
+    }
+
     private static let systemAudioStateLock = OSAllocatedUnfairLock(initialState: SystemAudioPermissionState())
+    private static let screenRecordingStateLock = OSAllocatedUnfairLock(initialState: ScreenRecordingPermissionState())
     private static let systemAudioProbeQueue = DispatchQueue(label: "com.meetmind.helper.sysaudio-probe-serial", qos: .userInitiated)
 
     /// Read-only dynamic lookup for macOS `TCCAccessPreflight("kTCCServiceAudioCapture", nil)`.
@@ -93,6 +99,26 @@ public enum ProcessProbe {
         }
     }
 
+    public static func markScreenRecordingGranted() {
+        screenRecordingStateLock.withLock { state in
+            state.observedStatus = "granted"
+            state.lastError = nil
+        }
+    }
+
+    public static func markScreenRecordingDenied(reason: String? = nil) {
+        screenRecordingStateLock.withLock { state in
+            state.observedStatus = "denied"
+            state.lastError = reason
+        }
+    }
+
+    public static func observedScreenRecordingState() -> (status: String?, lastError: String?) {
+        screenRecordingStateLock.withLock { state in
+            (state.observedStatus, state.lastError)
+        }
+    }
+
     /// Clears a stale "denied" status back to nil ("not_determined") when a fresh CoreAudio
     /// probe starts cleanly (OSStatus == noErr) with silence, while preserving an already
     /// capture-verified "granted" state. Returns true if already verified granted.
@@ -124,8 +150,15 @@ public enum ProcessProbe {
             micStatus = "not_determined"
         }
 
-        // CGPreflightScreenCaptureAccess never presents a TCC prompt.
-        let screenStatus = CGPreflightScreenCaptureAccess() ? "granted" : "not_determined"
+        // CGPreflightScreenCaptureAccess never presents a TCC prompt,
+        // but can remain true on macOS 15+ after SCShareableContent rejects the process.
+        let observedScreen = observedScreenRecordingState()
+        let screenStatus: String
+        if observedScreen.status == "denied" {
+            screenStatus = "denied"
+        } else {
+            screenStatus = CGPreflightScreenCaptureAccess() ? "granted" : "not_determined"
+        }
 
         let sysAudioSupported = supportsCoreAudioProcessTap()
         let observed = systemAudioStateLock.withLock { $0 }
@@ -163,7 +196,10 @@ public enum ProcessProbe {
 
     /// Explicitly requests macOS TCC permission for the given kind ("microphone" | "screenRecording" | "systemAudio").
     /// Must only be invoked from user-triggered `request_permission` command, NEVER background polling.
-    public static func requestPermission(kind: String) -> PermissionRequestResult {
+    public static func requestPermission(
+        kind: String,
+        verifyScreenCapture: (() -> (granted: Bool, errorMessage: String?))? = nil
+    ) -> PermissionRequestResult {
         switch kind {
         case "microphone":
             let auth = AVCaptureDevice.authorizationStatus(for: .audio)
@@ -239,6 +275,34 @@ public enum ProcessProbe {
 
         case "screenRecording":
             if CGPreflightScreenCaptureAccess() {
+                if let verifyScreenCapture {
+                    let probe = verifyScreenCapture()
+                    if probe.granted {
+                        markScreenRecordingGranted()
+                        let current = checkPermissions()
+                        return PermissionRequestResult(
+                            permissions: current,
+                            status: "granted",
+                            prompted: false,
+                            needsSystemSettings: false,
+                            detail: "Screen Recording permission is granted and verified via ScreenCaptureKit.",
+                            osStatus: nil
+                        )
+                    } else {
+                        let errMsg = probe.errorMessage ?? "ScreenCaptureKit rejected access."
+                        markScreenRecordingDenied(reason: errMsg)
+                        let updated = checkPermissions()
+                        return PermissionRequestResult(
+                            permissions: updated,
+                            status: "denied",
+                            prompted: true,
+                            needsSystemSettings: true,
+                            detail: "ScreenCaptureKit check failed (\(errMsg)). If the checkbox is already enabled in System Settings -> Privacy & Security -> Screen & System Audio Recording, select the app, click '-' to remove it, re-add it, and restart MeetMind.",
+                            osStatus: nil
+                        )
+                    }
+                }
+                markScreenRecordingGranted()
                 let current = checkPermissions()
                 return PermissionRequestResult(
                     permissions: current,

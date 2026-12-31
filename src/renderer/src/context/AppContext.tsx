@@ -118,6 +118,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const permissionsBusyRef = useRef(false);
   const recordingActionBusyRef = useRef(false);
   const statusSeqRef = useRef(0);
+  const lastPermRefreshMsgRef = useRef<string | null>(null);
   const userPickedModeRef = useRef(false);
   const nextToastIdRef = useRef(1);
   const toastTimersRef = useRef(new Map<number, number>());
@@ -282,6 +283,31 @@ export function AppProvider({ children }: { children: ReactNode }) {
     window.addEventListener('focus', onFocus);
     return () => window.removeEventListener('focus', onFocus);
   }, [refreshPermissions]);
+
+  useEffect(() => {
+    if (!settingsOpen || permissionsBusyRef.current) return;
+    void refreshPermissions(false);
+  }, [settingsOpen, refreshPermissions]);
+
+  const permissionNoticeText =
+    [status?.helperError, status?.telemetry?.lastWarning]
+      .find(
+        (msg): msg is string =>
+          typeof msg === 'string' &&
+          msg.length > 0 &&
+          (msg.includes('PERMISSION_DENIED') || msg.includes('屏幕录制权限')),
+      ) ?? null;
+
+  useEffect(() => {
+    if (!permissionNoticeText) {
+      lastPermRefreshMsgRef.current = null;
+      return;
+    }
+    if (lastPermRefreshMsgRef.current === permissionNoticeText) return;
+    lastPermRefreshMsgRef.current = permissionNoticeText;
+    if (permissionsBusyRef.current) return;
+    void refreshPermissions(false);
+  }, [permissionNoticeText, refreshPermissions]);
 
   useEffect(() => {
     if (!userPickedModeRef.current && status?.settings?.defaultCaptureMode) {

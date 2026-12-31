@@ -25,7 +25,9 @@ export type CaptureWarningCode =
   | 'window_fallback_fullscreen'
   | 'low_disk_space'
   | 'audio_tap_fallback_global'
-  | 'win10_device_loopback_fallback';
+  | 'win10_device_loopback_fallback'
+  | 'screen_permission_fallback_audio_only'
+  | 'PERMISSION_DENIED_SCREEN';
 
 export interface CaptureTarget {
   pids: number[];

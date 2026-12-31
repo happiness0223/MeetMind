@@ -110,6 +110,7 @@ public final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelega
             guard let content = contentResult.content else {
                 let errMsg = contentResult.errorMessage ?? "Unable to access ScreenCaptureKit shareable content."
                 io.logError("SCShareableContent failed: \(errMsg)")
+                ProcessProbe.markScreenRecordingDenied(reason: errMsg)
                 onError("PERMISSION_DENIED_SCREEN", errMsg, true)
                 return nil
             }
@@ -168,7 +169,11 @@ public final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelega
             if let startErr {
                 io.logError("SCStream.startCapture failed: \(startErr)")
                 _ = finishWriterSync(cancelOnly: true)
-                let code = isPermissionError(startErr) ? "PERMISSION_DENIED_SCREEN" : "STREAM_SYSTEM_STOPPED"
+                let denied = isPermissionError(startErr)
+                if denied {
+                    ProcessProbe.markScreenRecordingDenied(reason: startErr.localizedDescription)
+                }
+                let code = denied ? "PERMISSION_DENIED_SCREEN" : "STREAM_SYSTEM_STOPPED"
                 onError(code, "Failed to start ScreenCaptureKit stream: \(startErr.localizedDescription)", true)
                 return nil
             }
@@ -176,6 +181,7 @@ public final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelega
             let sessionStartNs = OutgoingEvent.monotonicNowNs()
             self.stream = newStream
             self.isStreaming = true
+            ProcessProbe.markScreenRecordingGranted()
             self.activeStreamConfig = streamConfig
             self.activeExcludeOwnPid = excludeOwnPid
             self.recoveryAttempts = 0
@@ -337,7 +343,10 @@ public final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelega
 
         let code = isUserStopped ? "STREAM_USER_STOPPED" : "PERMISSION_DENIED_SCREEN"
         let message = "ScreenCaptureKit stream stopped: \(error.localizedDescription)"
-        if isUserStopped, let onStreamTerminated = self.onStreamTerminated {
+        if isUserDeclined {
+            ProcessProbe.markScreenRecordingDenied(reason: error.localizedDescription)
+        }
+        if let onStreamTerminated = self.onStreamTerminated {
             onStreamTerminated(code, message)
         } else {
             onError?(code, message, true)
@@ -841,7 +850,20 @@ public final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelega
         )
     }
 
+    /// Active ScreenCaptureKit TCC probe invoked only by explicit user `request_permission`.
+    public static func probeScreenCaptureAccess(timeoutSeconds: Int = 5) -> (granted: Bool, errorMessage: String?) {
+        let result = fetchShareableContentSync(timeoutSeconds: timeoutSeconds)
+        if result.content != nil {
+            return (true, nil)
+        }
+        return (false, result.errorMessage ?? "Unable to access ScreenCaptureKit shareable content.")
+    }
+
     private func fetchShareableContentSync(timeoutSeconds: Int) -> (content: SCShareableContent?, errorMessage: String?) {
+        Self.fetchShareableContentSync(timeoutSeconds: timeoutSeconds)
+    }
+
+    private static func fetchShareableContentSync(timeoutSeconds: Int) -> (content: SCShareableContent?, errorMessage: String?) {
         let box = ShareableContentBox()
         let sema = DispatchSemaphore(value: 0)
 

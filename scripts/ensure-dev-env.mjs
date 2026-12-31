@@ -187,6 +187,18 @@ function stageMacosHelper() {
   try {
     copyFileSync(builtBinary, tempPath);
     chmodSync(tempPath, 0o755);
+    const entitlementsPath = join(REPO_ROOT, 'build', 'entitlements.helper.mac.plist');
+    const signArgs = ['--force', '--sign', '-', '--identifier', 'com.meetmind.desktop'];
+    if (isFile(entitlementsPath)) {
+      signArgs.push('--entitlements', entitlementsPath);
+    }
+    signArgs.push(tempPath);
+    const signed = spawnSync('codesign', signArgs, { encoding: 'utf8' });
+    if (signed.status !== 0) {
+      console.warn(
+        `[MeetMind] 警告：MeetMindHelper ad-hoc 签名失败：${(signed.stderr ?? '').trim()}`,
+      );
+    }
     renameSync(tempPath, targetPath);
   } catch (err) {
     try {

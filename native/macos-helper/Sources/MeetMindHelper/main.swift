@@ -60,7 +60,10 @@ while let line = readLine(strippingNewline: true) {
         }
         let reqId = command.reqId
         permissionQueue.async {
-            let result = ProcessProbe.requestPermission(kind: kind)
+            let result = ProcessProbe.requestPermission(
+                kind: kind,
+                verifyScreenCapture: { ScreenCaptureEngine.probeScreenCaptureAccess(timeoutSeconds: 5) }
+            )
             io.emit(.permissions(
                 result.permissions,
                 reqId: reqId,

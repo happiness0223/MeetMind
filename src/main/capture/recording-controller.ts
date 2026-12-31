@@ -164,6 +164,7 @@ export class RecordingController {
   private helperRunning = false;
   private helperError: string | null = null;
   private lastPermissionError: string | null = null;
+  private runtimeScreenDeniedReason: string | null = null;
   private permissionFlowPausedUntilMs = 0;
   private permissionBlockCooldownUntilMs = 0;
   private lastPauseLogged = false;
@@ -352,6 +353,7 @@ export class RecordingController {
       );
       if (options?.forceRefresh === true) {
         this.lastPermissionError = null;
+        this.runtimeScreenDeniedReason = null;
       }
       const merged = this.mergeWithHostPermissions(event.permissions);
       this.logger?.info('Permissions', 'Checked permissions', {
@@ -368,6 +370,7 @@ export class RecordingController {
         merged.screenRecording === 'granted'
       ) {
         this.lastPermissionError = null;
+        this.runtimeScreenDeniedReason = null;
         this.permissionBlockCooldownUntilMs = 0;
         return { ...merged, lastError: null };
       }
@@ -519,8 +522,10 @@ export class RecordingController {
       const hostScreenGranted = postHostScreen === 'granted' || hostTriggerGranted;
       const helperScreen = permissions.helperStatus?.screenRecording ?? permissions.screenRecording;
 
+      const needsScreenProbeVerification =
+        helperScreen === 'granted' || this.runtimeScreenDeniedReason !== null;
       const shouldInvokeHelperRequest =
-        helperScreen !== 'granted' &&
+        needsScreenProbeVerification ||
         (isPackagedApp || hostScreenGranted || !hostTriggerAttempted || hostTriggerError !== undefined);
 
       if (shouldInvokeHelperRequest) {
@@ -534,7 +539,21 @@ export class RecordingController {
             prompted = prompted || Boolean(evt.prompted);
             detail = evt.detail ?? detail;
             osStatus = evt.osStatus ?? osStatus;
-            permissions = this.mergeWithHostPermissions(evt.permissions);
+            const helperReportedDenied =
+              evt.status === 'denied' || evt.permissions.screenRecording === 'denied';
+            if (helperReportedDenied) {
+              this.runtimeScreenDeniedReason =
+                detail ?? this.runtimeScreenDeniedReason ?? 'Screen Recording TCC denied';
+              permissions = this.mergeWithHostPermissions({
+                ...evt.permissions,
+                screenRecording: 'denied',
+              });
+            } else if (evt.permissions.screenRecording === 'granted') {
+              this.runtimeScreenDeniedReason = null;
+              permissions = this.mergeWithHostPermissions(evt.permissions);
+            } else {
+              permissions = this.mergeWithHostPermissions(evt.permissions);
+            }
           } catch (err) {
             helperErr = err instanceof Error ? err.message : String(err);
           }
@@ -555,6 +574,10 @@ export class RecordingController {
         });
         this.lastPermissionError = diagnostic ?? this.lastPermissionError;
         permissions = { ...permissions, lastError: this.lastPermissionError };
+        const message =
+          permissions.screenRecording === 'denied'
+            ? `请在「录屏与系统录音」移除（点 -）并重新添加 ${tccHostName}，然后重启 MeetMind 生效`
+            : `请在「录屏与系统录音」开启 ${tccHostName}，授权后可能需重启应用生效`;
 
         return {
           kind,
@@ -562,7 +585,7 @@ export class RecordingController {
           prompted,
           openedSettings: openRes.opened,
           needsRestart: true,
-          message: `请在「录屏与系统录音」开启 ${tccHostName}，授权后可能需重启应用生效`,
+          message,
           error: finalError,
           detail,
           osStatus,
@@ -731,12 +754,20 @@ export class RecordingController {
     helperStatus: PermissionStatus,
     lastErrorOverride?: string | null,
   ): PermissionStatus {
-    return mergePermissionStatuses(helperStatus, {
+    const effectiveHelperStatus: PermissionStatus =
+      this.runtimeScreenDeniedReason !== null && helperStatus.screenRecording === 'granted'
+        ? { ...helperStatus, screenRecording: 'denied' }
+        : helperStatus;
+    const effectiveLastError =
+      lastErrorOverride !== undefined
+        ? lastErrorOverride
+        : (this.lastPermissionError ?? this.runtimeScreenDeniedReason);
+    return mergePermissionStatuses(effectiveHelperStatus, {
       isPackaged: this.hostPermissions?.isPackaged,
       tccHostName: this.hostPermissions?.tccHostName,
       electronMic: this.hostPermissions?.getMediaAccessStatus?.('microphone'),
       electronScreen: this.hostPermissions?.getMediaAccessStatus?.('screen'),
-      lastError: lastErrorOverride !== undefined ? lastErrorOverride : this.lastPermissionError,
+      lastError: effectiveLastError,
     });
   }
 
@@ -1259,6 +1290,10 @@ export class RecordingController {
           lastWarning = null;
         }
 
+        if (this.activeCaptureMode === 'video_audio' && event.videoFrames > 0) {
+          this.runtimeScreenDeniedReason = null;
+        }
+
         this.telemetry = {
           durationMs: event.durationMs,
           videoFrames: event.videoFrames,
@@ -1292,21 +1327,53 @@ export class RecordingController {
         break;
       }
 
-      case 'target_changed':
+      case 'target_changed': {
+        const isAudioOnlyFallback =
+          event.reason === 'fallback_to_audio_only' ||
+          event.reason === 'fallback_to_mic_only' ||
+          event.reason === 'degraded_to_audio_only' ||
+          event.reason === 'degraded_to_mic_only' ||
+          event.reason === 'switched_to_audio_only';
+        if (
+          isAudioOnlyFallback &&
+          this.activeMeetingId &&
+          this.activeCaptureMode === 'video_audio'
+        ) {
+          this.activeCaptureMode = 'audio_only';
+          this.db.updateMeetingCaptureMode(this.activeMeetingId, 'audio_only');
+          this.logger?.warn('Capture', 'Session downgraded to audio_only', {
+            meetingId: this.activeMeetingId,
+            currentSource: event.currentSource,
+            reason: event.reason,
+          });
+        }
         this.telemetry = {
           ...this.telemetry,
           currentSource: event.currentSource,
         };
         this.emitStatus();
         break;
+      }
 
-      case 'warning':
+      case 'warning': {
+        if (
+          event.code === 'screen_permission_fallback_audio_only' ||
+          event.code === 'PERMISSION_DENIED_SCREEN'
+        ) {
+          this.runtimeScreenDeniedReason = event.message;
+          this.lastPermissionError = event.message;
+          this.logger?.warn('Capture', 'Screen recording permission warning received', {
+            code: event.code,
+            message: event.message,
+          });
+        }
         this.telemetry = {
           ...this.telemetry,
           lastWarning: event.message,
         };
         this.emitStatus();
         break;
+      }
 
       case 'error': {
         const formattedErr = `${event.code}: ${event.message}`;
@@ -1324,6 +1391,10 @@ export class RecordingController {
           ...this.telemetry,
           lastWarning: event.message,
         };
+        if (event.code === 'PERMISSION_DENIED_SCREEN') {
+          this.runtimeScreenDeniedReason = formattedErr;
+          this.lastPermissionError = formattedErr;
+        }
         if (isPermissionDenied) {
           this.permissionBlockCooldownUntilMs = Date.now() + 120_000;
           if (!this.activeMeetingId) {
@@ -1364,6 +1435,8 @@ export class RecordingController {
         ) {
           continue;
         }
+        let effectiveMode: CaptureMode = this.settings.defaultCaptureMode;
+        let degradedWarning: string | null = null;
         if (action.mode === 'auto' && this.hostPermissions) {
           const nowMs = Date.now();
           if (nowMs < this.permissionBlockCooldownUntilMs) {
@@ -1382,41 +1455,70 @@ export class RecordingController {
           ) {
             continue;
           }
-          const mode = this.settings.defaultCaptureMode;
-          const missing =
-            mode === 'video_audio'
-              ? perms.screenRecording !== 'granted' || perms.microphone !== 'granted'
-              : perms.microphone !== 'granted' || perms.systemAudio === 'denied';
-          if (missing) {
-            this.logger?.warn('Detector', 'Auto-capture blocked: missing required permissions', {
-              mode,
-              microphone: perms.microphone,
-              systemAudio: perms.systemAudio,
-              screenRecording: perms.screenRecording,
-              appName: action.snapshot?.appName,
-              pid: action.snapshot?.pid,
-            });
-            this.permissionBlockCooldownUntilMs = nowMs + 60_000;
-            this.detector.cancelActive(nowMs);
-            this.telemetry = {
-              ...this.telemetry,
-              lastWarning: '检测到会议，但尚未授予所需权限，已跳过自动录制。请前往「设置 → 通用与权限」完成授权。',
-            };
-            this.emitStatus();
-            continue;
+          if (
+            effectiveMode === 'video_audio' &&
+            perms.screenRecording === 'denied' &&
+            perms.microphone === 'granted' &&
+            perms.systemAudio === 'granted'
+          ) {
+            effectiveMode = 'audio_only';
+            degradedWarning =
+              '检测到会议，但屏幕录制权限被拒绝，已自动降级为仅音频录制以免漏录。如需画面，请前往「设置 → 通用与权限」重新授权并重启 MeetMind。';
+            this.logger?.warn(
+              'Detector',
+              'Auto-capture degraded from video_audio to audio_only because screenRecording is denied',
+              {
+                microphone: perms.microphone,
+                systemAudio: perms.systemAudio,
+                screenRecording: perms.screenRecording,
+                appName: action.snapshot?.appName,
+                pid: action.snapshot?.pid,
+              },
+            );
+          } else {
+            const missing =
+              effectiveMode === 'video_audio'
+                ? perms.screenRecording !== 'granted' || perms.microphone !== 'granted'
+                : perms.microphone !== 'granted' || perms.systemAudio === 'denied';
+            if (missing) {
+              this.logger?.warn('Detector', 'Auto-capture blocked: missing required permissions', {
+                mode: effectiveMode,
+                microphone: perms.microphone,
+                systemAudio: perms.systemAudio,
+                screenRecording: perms.screenRecording,
+                appName: action.snapshot?.appName,
+                pid: action.snapshot?.pid,
+              });
+              this.permissionBlockCooldownUntilMs = nowMs + 60_000;
+              this.detector.cancelActive(nowMs);
+              this.telemetry = {
+                ...this.telemetry,
+                lastWarning:
+                  '检测到会议，但尚未授予所需权限，已跳过自动录制。请前往「设置 → 通用与权限」完成授权。',
+              };
+              this.emitStatus();
+              continue;
+            }
           }
         }
 
         const target = action.snapshot
           ? this.lastMatchedTargets.get(action.snapshot.ruleId)
           : undefined;
-        await this.beginCaptureSession(
-          this.settings.defaultCaptureMode,
+        const started = await this.beginCaptureSession(
+          effectiveMode,
           action.snapshot,
           target,
           false,
           expectedEpoch,
         );
+        if (started && degradedWarning) {
+          this.telemetry = {
+            ...this.telemetry,
+            lastWarning: degradedWarning,
+          };
+          this.emitStatus();
+        }
       } else if (action.type === 'switch_target_fullscreen') {
         this.handleSwitchTargetFullscreen();
       } else if (action.type === 'stop_capture') {

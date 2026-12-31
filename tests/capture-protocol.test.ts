@@ -1624,4 +1624,280 @@ rl.on('line', (line) => {
     await controller.shutdown();
     db.close();
   });
+
+  it('gracefully degrades an active video_audio session to audio_only on screen_permission_fallback_audio_only warning without aborting', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'meetmind-screen-fallback-'));
+    tempDirs.push(dir);
+    const storageRoot = join(dir, 'meetings');
+    const scriptPath = join(dir, 'mock-fallback-helper.mjs');
+
+    writeFileSync(
+      scriptPath,
+      `
+import readline from 'node:readline';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+
+const emit = (o) => process.stdout.write(JSON.stringify(o) + '\\n');
+let activeDir = null;
+
+emit({
+  v: 1,
+  type: 'ready',
+  ts: Date.now(),
+  platform: 'macos',
+  osVersion: '15.3.0',
+  capabilities: { processTapAudioOnly: true, processLoopback: false, borderlessWgc: false },
+});
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  const cmd = JSON.parse(line);
+  if (cmd.type === 'ping') {
+    emit({
+      v: 1,
+      type: 'ready',
+      ts: Date.now(),
+      reqId: cmd.reqId,
+      platform: 'macos',
+      osVersion: '15.3.0',
+      capabilities: { processTapAudioOnly: true, processLoopback: false, borderlessWgc: false },
+    });
+  } else if (cmd.type === 'check_permissions') {
+    // Simulate stale CGPreflightScreenCaptureAccess() == true!
+    emit({
+      v: 1,
+      type: 'permissions',
+      ts: Date.now(),
+      reqId: cmd.reqId,
+      permissions: { microphone: 'granted', systemAudio: 'granted', screenRecording: 'granted' },
+    });
+  } else if (cmd.type === 'start_capture') {
+    activeDir = cmd.outputDir;
+    mkdirSync(activeDir, { recursive: true });
+    writeFileSync(join(activeDir, 'mic.wav'), Buffer.alloc(64, 1));
+    writeFileSync(join(activeDir, 'sys.wav'), Buffer.alloc(64, 1));
+    emit({
+      v: 1,
+      type: 'warning',
+      ts: Date.now(),
+      code: 'screen_permission_fallback_audio_only',
+      message: '屏幕录制权限被拒绝（SCStreamErrorUserDeclined），已自动降级为仅音频（系统音频 + 麦克风）继续录制以免漏录。',
+    });
+    emit({
+      v: 1,
+      type: 'target_changed',
+      ts: Date.now(),
+      currentSource: 'process_tap:global',
+      reason: 'fallback_to_audio_only',
+    });
+    emit({
+      v: 1,
+      type: 'heartbeat',
+      ts: Date.now(),
+      durationMs: 2500,
+      videoFrames: 0,
+      droppedFrames: 0,
+      micRmsDb: -28,
+      sysRmsDb: -22,
+      micDriftMs: 0.4,
+      diskFreeMb: 8192,
+      currentSource: 'process_tap:global',
+    });
+  } else if (cmd.type === 'stop_capture') {
+    const manifestPath = join(activeDir, 'recording_manifest.json');
+    writeFileSync(manifestPath, JSON.stringify({ schemaVersion: 1, tracks: {} }), 'utf8');
+    emit({
+      v: 1,
+      type: 'finalized',
+      ts: Date.now(),
+      reqId: cmd.reqId,
+      files: { mic: 'mic.wav', sys: 'sys.wav' },
+      manifestPath,
+      durationMs: 3200,
+      warnings: ['PERMISSION_DENIED_SCREEN', 'screen_permission_fallback_audio_only'],
+    });
+  }
+});
+`,
+      'utf8',
+    );
+
+    const db = new DbAdapter(':memory:', SCHEMA_SQL);
+    db.seedBuiltins();
+    const controller = new RecordingController({
+      db,
+      defaultStorageRoot: storageRoot,
+      helperBinaryPath: process.execPath,
+      helperArgs: [scriptPath],
+      sidecar: new CaptureSidecarManager(),
+      platform: 'darwin',
+      pollIntervalMs: 60_000,
+      hostPermissions: {
+        isPackaged: true,
+        tccHostName: 'MeetMind',
+        getMediaAccessStatus: () => 'granted',
+      },
+    });
+
+    await controller.initialize();
+    const startRes = await controller.startManualRecording('video_audio');
+    expect(startRes.ok).toBe(true);
+    const meetingId = db.listMeetings()[0]?.id;
+    expect(meetingId).toBeTruthy();
+
+    await new Promise((r) => setTimeout(r, 120));
+
+    const snap = controller.getStatusSnapshot();
+    expect(snap.detectorState).toBe('RECORDING_MANUAL');
+    expect(snap.activeMeetingId).toBe(meetingId);
+    expect(snap.activeCaptureMode).toBe('audio_only');
+    expect(snap.helperError).toBeNull();
+    expect(snap.telemetry.currentSource).toBe('process_tap:global');
+    expect(snap.telemetry.lastWarning).toContain('已自动降级为仅音频');
+    expect(db.getMeeting(meetingId!)?.captureMode).toBe('audio_only');
+
+    // Runtime screen denial overrides stale CGPreflight granted + host granted.
+    const perms = await controller.getPermissions();
+    expect(perms.screenRecording).toBe('denied');
+    expect(perms.lastError).toContain('SCStreamErrorUserDeclined');
+
+    const stopRes = await controller.stopRecording();
+    expect(stopRes.ok).toBe(true);
+    const finalized = db.getMeeting(meetingId!);
+    expect(finalized?.status).toBe('ready');
+    expect(finalized?.captureMode).toBe('audio_only');
+
+    await controller.shutdown();
+    db.close();
+  });
+
+  it('auto-capture degrades directly to audio_only when screenRecording is denied and audio permissions are granted', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'meetmind-auto-degrade-'));
+    tempDirs.push(dir);
+    const cmdLogPath = join(dir, 'cmds.jsonl');
+    const scriptPath = join(dir, 'auto-degrade-helper.mjs');
+
+    writeFileSync(
+      scriptPath,
+      `
+import readline from 'node:readline';
+import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+
+const emit = (o) => process.stdout.write(JSON.stringify(o) + '\\n');
+emit({
+  v: 1,
+  type: 'ready',
+  ts: Date.now(),
+  platform: 'macos',
+  osVersion: '15.3.0',
+  capabilities: { processTapAudioOnly: true, processLoopback: false, borderlessWgc: false },
+});
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  const cmd = JSON.parse(line);
+  appendFileSync(${JSON.stringify(cmdLogPath)}, line + '\\n');
+  if (cmd.type === 'ping') {
+    emit({
+      v: 1,
+      type: 'ready',
+      ts: Date.now(),
+      reqId: cmd.reqId,
+      platform: 'macos',
+      osVersion: '15.3.0',
+      capabilities: { processTapAudioOnly: true, processLoopback: false, borderlessWgc: false },
+    });
+  } else if (cmd.type === 'list_sources') {
+    emit({
+      v: 1,
+      type: 'sources',
+      ts: Date.now(),
+      reqId: cmd.reqId,
+      sources: [{
+        pid: 999,
+        bundleId: 'com.tencent.meeting',
+        processName: 'TencentMeeting',
+        windowId: 12,
+        width: 1280,
+        height: 720,
+        visibleMainWindowCount: 1,
+        largestWindowArea: 1280 * 720,
+        isRunningInput: true,
+        isRunningOutput: true,
+      }],
+    });
+  } else if (cmd.type === 'check_permissions') {
+    emit({
+      v: 1,
+      type: 'permissions',
+      ts: Date.now(),
+      reqId: cmd.reqId,
+      permissions: { microphone: 'granted', systemAudio: 'granted', screenRecording: 'denied' },
+    });
+  } else if (cmd.type === 'start_capture') {
+    mkdirSync(cmd.outputDir, { recursive: true });
+    writeFileSync(join(cmd.outputDir, 'mic.wav'), Buffer.alloc(64, 1));
+    writeFileSync(join(cmd.outputDir, 'sys.wav'), Buffer.alloc(64, 1));
+  } else if (cmd.type === 'stop_capture' || cmd.type === 'abort_capture') {
+    emit({
+      v: 1,
+      type: 'finalized',
+      ts: Date.now(),
+      reqId: cmd.reqId,
+      files: {},
+      manifestPath: '',
+      durationMs: 0,
+      warnings: [],
+    });
+  }
+});
+`,
+      'utf8',
+    );
+
+    const db = new DbAdapter(':memory:', SCHEMA_SQL);
+    db.seedBuiltins();
+    const controller = new RecordingController({
+      db,
+      defaultStorageRoot: join(dir, 'meetings'),
+      helperBinaryPath: process.execPath,
+      helperArgs: [scriptPath],
+      sidecar: new CaptureSidecarManager(),
+      platform: 'darwin',
+      pollIntervalMs: 60_000,
+      hostPermissions: {
+        isPackaged: true,
+        tccHostName: 'MeetMind',
+        getMediaAccessStatus: () => 'granted',
+      },
+    });
+
+    await controller.initialize();
+    await controller.pollOnce(0);
+    await controller.pollOnce(4_500);
+
+    let cmds: Array<Record<string, unknown>> = [];
+    for (let attempt = 0; attempt < 25; attempt += 1) {
+      cmds = readFileSync(cmdLogPath, 'utf8')
+        .trim()
+        .split('\n')
+        .filter(Boolean)
+        .map((l) => JSON.parse(l) as Record<string, unknown>);
+      if (cmds.some((c) => c.type === 'start_capture')) {
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    const startCmds = cmds.filter((c) => c.type === 'start_capture');
+    expect(startCmds).toHaveLength(1);
+    expect(startCmds[0]?.mode).toBe('audio_only');
+    expect(controller.getDetectorState()).toBe('RECORDING');
+    expect(controller.getStatusSnapshot().activeCaptureMode).toBe('audio_only');
+    expect(controller.getStatusSnapshot().telemetry.lastWarning).toContain('已自动降级为仅音频录制');
+
+    await controller.shutdown();
+    db.close();
+  });
 });
