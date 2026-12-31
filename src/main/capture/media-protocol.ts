@@ -2,7 +2,9 @@ import { createReadStream, existsSync, realpathSync, statSync } from 'node:fs';
 import { extname } from 'node:path';
 import { Readable } from 'node:stream';
 import type { KeyframeRecord, MeetingRecord } from '@shared/types/meeting';
-import { assertPathInside } from '../security/keystore';
+import { assertPathInside, assertRealPathInside } from '../security/keystore';
+
+export { assertRealPathInside };
 
 export type MediaTrackKind = 'video' | 'mic' | 'sys';
 
@@ -164,33 +166,6 @@ function buildEtag(fileSize: number, mtimeMs: number): string {
   return `"mm-${fileSize.toString(16)}-${Math.floor(mtimeMs).toString(16)}"`;
 }
 
-/**
- * Resolves symlinks via `realpathSync` and verifies the real target remains
- * strictly contained inside `realpathSync(rootDir)`.
- */
-export function assertRealPathInside(rootDir: string, targetPath: string): string {
-  const logicalTarget = assertPathInside(rootDir, targetPath);
-  if (!existsSync(rootDir)) {
-    throw new Error(`Root directory does not exist: ${rootDir}`);
-  }
-  const realRoot = realpathSync(rootDir);
-  if (!existsSync(logicalTarget)) {
-    // Still ensure existing parent chain cannot escape `realRoot` via symlink.
-    let probe = logicalTarget;
-    while (!existsSync(probe)) {
-      const parent = probe.replace(/[\\/][^\\/]+$/, '');
-      if (!parent || parent === probe) break;
-      probe = parent;
-    }
-    if (existsSync(probe)) {
-      const realProbe = realpathSync(probe);
-      assertPathInside(realRoot, realProbe);
-    }
-    return logicalTarget;
-  }
-  const realTarget = realpathSync(logicalTarget);
-  return assertPathInside(realRoot, realTarget);
-}
 
 /**
  * Resolves a validated route to a real file inside BOTH `storageRoot` AND `meeting.mediaDir`,

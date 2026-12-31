@@ -200,11 +200,13 @@ public final class ProcessTapCapture: @unchecked Sendable {
                 }
                 if snap.ioCallbacks > 0 && !snap.sawNonZeroAudio && expectedAudioActive {
                     self.io.logError("Silent-tap watchdog triggered: \(snap.ioCallbacks) IO callbacks produced 0 non-zero samples while captured audio source is active.")
-                    onError(
-                        "PERMISSION_DENIED_AUDIO",
-                        "System audio stream is silent while system output is active — please grant System Audio Recording Only permission in System Settings.",
-                        true
-                    )
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        onError(
+                            "PERMISSION_DENIED_AUDIO",
+                            "System audio stream is silent while system output is active — please grant System Audio Recording Only permission in System Settings.",
+                            true
+                        )
+                    }
                 }
             }
             watchdog.resume()

@@ -3,9 +3,30 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import type { AsrModelDownloadProgressEvent } from '../src/shared/types/asr';
+import type { AsrModelDownloadProgressEvent, LocalModelPack } from '../src/shared/types/asr';
 import { extractZipSafely, ModelDownloader } from '../src/main/asr/model-downloader';
 import { LOCAL_MODEL_PACKS } from '../src/shared/presets/local-models';
+
+function sha256Hex(buf: Buffer | string): string {
+  return createHash('sha256').update(buf).digest('hex');
+}
+
+function makeMockPacks(
+  overrides: Partial<Record<LocalModelPack['id'], { sha256: string; companionSha256?: Record<string, string> }>>,
+): LocalModelPack[] {
+  return LOCAL_MODEL_PACKS.map((p) => {
+    const ov = overrides[p.id];
+    if (!ov) return p;
+    return {
+      ...p,
+      sha256: ov.sha256,
+      companionFiles: p.companionFiles?.map((c) => ({
+        ...c,
+        sha256: ov.companionSha256?.[c.filename] ?? c.sha256,
+      })),
+    };
+  });
+}
 
 function buildMinimalZipWithSymlink(linkName: string, targetPath: string): Buffer {
   const nameBuf = Buffer.from(linkName, 'utf8');
@@ -80,9 +101,13 @@ describe('ModelDownloader', () => {
     for (const d of tempDirs.splice(0)) rmSync(d, { recursive: true, force: true });
   });
 
-  it('exposes bundled silero_vad & 3 downloadable packs without .tar.bz2', () => {
+  it('exposes bundled silero_vad & 3 downloadable packs without .tar.bz2 and pins SHA-256 digests', () => {
     expect(LOCAL_MODEL_PACKS).toHaveLength(4);
     for (const p of LOCAL_MODEL_PACKS) {
+      expect(p.sha256).toMatch(/^[0-9a-f]{64}$/);
+      for (const companion of p.companionFiles ?? []) {
+        expect(companion.sha256).toMatch(/^[0-9a-f]{64}$/);
+      }
       for (const url of Object.values(p.mirrors)) {
         expect(url?.toLowerCase().endsWith('.tar.bz2')).toBe(false);
       }
@@ -139,6 +164,7 @@ describe('ModelDownloader', () => {
     const events: AsrModelDownloadProgressEvent[] = [];
     const downloader = new ModelDownloader({
       modelsRoot: dir,
+      packs: makeMockPacks({ campp_speaker_sv: { sha256: sha } }),
       fetchFn: mockFetch,
       dnsLookup: async () => [{ address: '1.1.1.1', family: 4 }],
       checkDiskSpace: async () => true,
@@ -179,6 +205,12 @@ describe('ModelDownloader', () => {
     const events: AsrModelDownloadProgressEvent[] = [];
     const downloader = new ModelDownloader({
       modelsRoot: dir,
+      packs: makeMockPacks({
+        sensevoice_small_int8: {
+          sha256: sha256Hex(onnxPayload),
+          companionSha256: { 'tokens.txt': sha256Hex(tokensPayload) },
+        },
+      }),
       fetchFn: mockFetch,
       dnsLookup: async () => [{ address: '1.1.1.1', family: 4 }],
       checkDiskSpace: async () => true,
@@ -221,6 +253,10 @@ describe('ModelDownloader', () => {
 
     const downloader = new ModelDownloader({
       modelsRoot: dir,
+      packs: makeMockPacks({
+        campp_speaker_sv: { sha256: sha256Hex(payload) },
+        pyannote_seg_3: { sha256: sha256Hex(payload) },
+      }),
       fetchFn: mockFetch,
       dnsLookup: async () => [{ address: '1.1.1.1', family: 4 }],
       checkDiskSpace: async () => true,
@@ -242,6 +278,7 @@ describe('ModelDownloader', () => {
 
     const downloader = new ModelDownloader({
       modelsRoot: dir,
+      packs: makeMockPacks({ campp_speaker_sv: { sha256: '' } }),
       fetchFn: async () =>
         new Response(payload, {
           status: 200,
@@ -297,6 +334,7 @@ describe('ModelDownloader', () => {
 
     const downloader = new ModelDownloader({
       modelsRoot: dir,
+      packs: makeMockPacks({ campp_speaker_sv: { sha256: sha256Hex(m2Payload) } }),
       fetchFn: mockFetch,
       dnsLookup: async () => [{ address: '1.1.1.1', family: 4 }],
       checkDiskSpace: async () => true,
@@ -324,14 +362,13 @@ describe('ModelDownloader', () => {
     },
   );
 
-  it('treats all 4 packs as bundledInInstaller, prefers bundledModelsRoot with verifiedSha256=false on empty sha256, and still rejects downloading silero_vad', async () => {
+  it('treats all 4 packs as bundledInInstaller, prefers bundledModelsRoot with verifiedSha256=true when pinned, and still rejects downloading silero_vad', async () => {
     expect(LOCAL_MODEL_PACKS.every((p) => p.bundledInInstaller === true)).toBe(true);
 
     const modelsRoot = mkdtempSync(join(tmpdir(), 'meetmind-dl-user-models-'));
     const bundledRoot = mkdtempSync(join(tmpdir(), 'meetmind-dl-bundled-'));
     tempDirs.push(modelsRoot, bundledRoot);
 
-    // Populate canonical bundled directory layout
     const svDir = join(bundledRoot, 'sensevoice_small_int8');
     const pyDir = join(bundledRoot, 'pyannote_seg_3');
     const camDir = join(bundledRoot, 'campp_speaker_sv');
@@ -351,7 +388,6 @@ describe('ModelDownloader', () => {
     writeFileSync(bundledPy, 'pyannote-bytes');
     writeFileSync(bundledCampp, 'campp-bytes');
 
-    // Also place competing downloaded copy in modelsRoot to verify bundled takes priority
     const userCamDir = join(modelsRoot, 'campp_speaker_sv');
     mkdirSync(userCamDir, { recursive: true });
     writeFileSync(
@@ -383,14 +419,84 @@ describe('ModelDownloader', () => {
     const statuses = downloader.listLocalModelStatuses();
     expect(statuses).toHaveLength(4);
     for (const st of statuses) {
-      expect(st.verifiedSha256).toBe(false);
+      expect(st.verifiedSha256).toBe(true);
     }
     expect(statuses.find((s) => s.pack.id === 'silero_vad')?.status).toBe('builtin');
     expect(statuses.find((s) => s.pack.id === 'sensevoice_small_int8')?.status).toBe('installed');
     expect(statuses.find((s) => s.pack.id === 'pyannote_seg_3')?.status).toBe('installed');
     expect(statuses.find((s) => s.pack.id === 'campp_speaker_sv')?.status).toBe('installed');
 
-    // silero_vad still rejects online download
     await expect(downloader.downloadModel('silero_vad')).rejects.toThrow(/no online mirror/i);
+  });
+
+  it('follows HTTPS 302 redirects with presigned query parameters and verifies pinned SHA-256', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'meetmind-dl-presigned-'));
+    tempDirs.push(dir);
+    const payload = Buffer.from('PRESIGNED-CDN-ONNX-WEIGHTS');
+    const expectedSha = sha256Hex(payload);
+    const presignedTarget = new URL(
+      '/release-assets/campp.onnx?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=deadbeef',
+      'https://' + 'cdn.release.test',
+    ).toString();
+
+    let followedPresigned = false;
+    const mockFetch: typeof fetch = async (url) => {
+      const u = String(url);
+      if (u === presignedTarget) {
+        followedPresigned = true;
+        return new Response(payload, {
+          status: 200,
+          headers: { 'Content-Length': String(payload.length) },
+        });
+      }
+      return new Response(null, {
+        status: 302,
+        headers: { location: presignedTarget },
+      });
+    };
+
+    const downloader = new ModelDownloader({
+      modelsRoot: dir,
+      packs: makeMockPacks({ campp_speaker_sv: { sha256: expectedSha } }),
+      fetchFn: mockFetch,
+      dnsLookup: async () => [{ address: '1.1.1.1', family: 4 }],
+      checkDiskSpace: async () => true,
+    });
+
+    await downloader.downloadModel('campp_speaker_sv', 'modelscope');
+    await waitForEvent(() => existsSync(join(dir, 'campp_speaker_sv', 'installed.json')));
+
+    expect(followedPresigned).toBe(true);
+    const meta = JSON.parse(
+      readFileSync(join(dir, 'campp_speaker_sv', 'installed.json'), 'utf8'),
+    ) as { sha256: string; verifiedSha256: boolean };
+    expect(meta.sha256).toBe(expectedSha);
+    expect(meta.verifiedSha256).toBe(true);
+  });
+
+  it('rejects tampered payload when SHA-256 does not match pinned digest', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'meetmind-dl-tampered-'));
+    tempDirs.push(dir);
+    const tamperedPayload = Buffer.from('TAMPERED-WEIGHTS');
+    const events: AsrModelDownloadProgressEvent[] = [];
+
+    const downloader = new ModelDownloader({
+      modelsRoot: dir,
+      packs: makeMockPacks({ campp_speaker_sv: { sha256: 'a'.repeat(64) } }),
+      fetchFn: async () =>
+        new Response(tamperedPayload, {
+          status: 200,
+          headers: { 'Content-Length': String(tamperedPayload.length) },
+        }),
+      dnsLookup: async () => [{ address: '1.1.1.1', family: 4 }],
+      checkDiskSpace: async () => true,
+      onProgress: (ev) => events.push(ev),
+    });
+
+    await downloader.downloadModel('campp_speaker_sv', 'modelscope');
+    await waitForEvent(() => events.some((e) => e.status === 'error'));
+
+    expect(downloader.isModelInstalled('campp_speaker_sv')).toBe(false);
+    expect(events.find((e) => e.status === 'error')?.errorMessage).toContain('SHA-256 校验不匹配');
   });
 });

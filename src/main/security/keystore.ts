@@ -1,5 +1,5 @@
 import { lookup as dnsLookup } from 'node:dns/promises';
-import { realpathSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { isAbsolute, relative, resolve } from 'node:path';
 import type { CustomHeaderMeta, ProviderKeyStatus } from '@shared/types/llm';
 
@@ -278,10 +278,6 @@ export function redactSecrets(input: string): string {
     .replace(/\b(?:sk-[A-Za-z0-9._-]{8,}|AIza[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{12,})/g, '[REDACTED]');
 }
 
-export interface UrlValidationOptions {
-  allowInsecureLanHttp?: boolean;
-}
-
 export interface UrlValidationResult {
   ok: boolean;
   normalizedOriginUrl?: string;
@@ -312,6 +308,11 @@ export interface ProviderUrlValidationOptions {
    * credentials, query parameters, and fragments.
    */
   allowInsecureLanHttp?: boolean;
+  /**
+   * Allow URL query parameters (e.g. CDN / GitHub Releases / OSS presigned download redirects).
+   * Fragments (`#...`) remain blocked. Defaults to false.
+   */
+  allowQuery?: boolean;
 }
 
 export interface ProviderUrlDnsValidationOptions extends ProviderUrlValidationOptions {
@@ -554,8 +555,11 @@ export function validateProviderBaseUrl(
   if (parsed.username || parsed.password) {
     return { ok: false, error: 'Embedded credentials (user:pass@) are not allowed in Base URL.' };
   }
-  if (parsed.search || parsed.hash) {
-    return { ok: false, error: 'Query parameters and fragments are not allowed in Base URL.' };
+  if (parsed.hash) {
+    return { ok: false, error: 'Fragments are not allowed in Base URL.' };
+  }
+  if (parsed.search && !options.allowQuery) {
+    return { ok: false, error: 'Query parameters are not allowed in Base URL.' };
   }
 
   const isLocal = Boolean(options.isLocal);
@@ -652,6 +656,7 @@ export async function validateProviderBaseUrlWithDns(
   const syncResult = validateProviderBaseUrl(rawUrl, {
     isLocal: options.isLocal,
     allowInsecureLanHttp: options.allowInsecureLanHttp,
+    allowQuery: options.allowQuery,
   });
   if (!syncResult.ok) {
     return syncResult;
@@ -725,97 +730,6 @@ export async function validateProviderBaseUrlWithDns(
   return syncResult;
 }
 
-function isLoopbackHost(hostname: string): boolean {
-  const lower = hostname.toLowerCase();
-  return lower === 'localhost' || lower === '127.0.0.1' || lower === '::1' || lower === '[::1]';
-}
-
-function isPrivateLanIpv4(hostname: string): boolean {
-  const parts = hostname.split('.');
-  if (parts.length !== 4) return false;
-  const nums = parts.map((p) => Number(p));
-  if (nums.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
-  const [a, b] = nums;
-  return a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
-}
-
-function isBlockedHost(hostname: string): string | null {
-  const lower = hostname.toLowerCase().replace(/^\[|\]$/g, '');
-  if (
-    lower === '0.0.0.0' ||
-    lower === '::' ||
-    lower === '::ffff:0:0' ||
-    lower === '::ffff:0.0.0.0'
-  ) {
-    return '0.0.0.0 / unspecified host is blocked.';
-  }
-  if (
-    lower.startsWith('169.254.') ||
-    lower.startsWith('::ffff:a9fe:') ||
-    lower.startsWith('::ffff:169.254.')
-  ) {
-    return 'Link-local metadata address (169.254.0.0/16) is blocked.';
-  }
-  if (/^fe[89ab][0-9a-f]:/.test(lower)) {
-    return 'IPv6 link-local address (fe80::/10) is blocked.';
-  }
-  return null;
-}
-
-/**
- * SSRF & URL safety validator (#5 P0-4):
- * - Remote: https: only.
- * - http: allowed ONLY for loopback (localhost / 127.0.0.1 / [::1]) or explicit LAN toggle (RFC1918).
- * - Blocks file:, data:, 169.254.0.0/16, fe80::/10, 0.0.0.0, embedded user:pass@, query/fragment strings.
- */
-export function validateBaseUrl(
-  rawUrl: string,
-  options: UrlValidationOptions = {},
-): UrlValidationResult {
-  const trimmed = rawUrl.trim();
-  if (!trimmed) {
-    return { ok: false, error: 'Base URL cannot be empty.' };
-  }
-  let parsed: URL;
-  try {
-    parsed = new URL(trimmed);
-  } catch {
-    return { ok: false, error: 'Invalid URL format.' };
-  }
-
-  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-    return { ok: false, error: `Unsupported protocol "${parsed.protocol}". Only https: (or loopback http:) is allowed.` };
-  }
-  if (parsed.username || parsed.password) {
-    return { ok: false, error: 'Embedded credentials (user:pass@) are not allowed in Base URL.' };
-  }
-  if (parsed.search || parsed.hash) {
-    return { ok: false, error: 'Query parameters and fragments are not allowed in Base URL.' };
-  }
-
-  const blockedReason = isBlockedHost(parsed.hostname);
-  if (blockedReason) {
-    return { ok: false, error: blockedReason };
-  }
-
-  if (parsed.protocol === 'http:') {
-    const loopback = isLoopbackHost(parsed.hostname);
-    const allowedLan = Boolean(options.allowInsecureLanHttp) && isPrivateLanIpv4(parsed.hostname);
-    if (!loopback && !allowedLan) {
-      return {
-        ok: false,
-        error:
-          'Insecure http: is only permitted for loopback (localhost/127.0.0.1/[::1]) or private LAN IPs when allow_insecure_lan_http is enabled.',
-      };
-    }
-  }
-
-  return {
-    ok: true,
-    normalizedOriginUrl: parsed.toString().replace(/\/+$/, ''),
-  };
-}
-
 /**
  * Sanitize user-facing meeting title into a safe cross-platform filename (#5 P1-6).
  */
@@ -855,11 +769,29 @@ export function assertPathInside(rootDir: string, targetPath: string): string {
 /**
  * Enforce both lexical (`path.resolve`) and real-path (`realpathSync`) containment
  * so symlinks inside `rootDir` cannot escape the directory boundary.
- * Throws if either path does not exist or resolves outside `rootDir`.
+ * When `targetPath` does not exist yet, walks up to the nearest existing ancestor
+ * to ensure no intermediate symlink escapes `realpathSync(rootDir)`.
  */
 export function assertRealPathInside(rootDir: string, targetPath: string): string {
   const logicalTarget = assertPathInside(rootDir, targetPath);
-  const realRoot = realpathSync(resolve(rootDir));
+  const resolvedRoot = resolve(rootDir);
+  if (!existsSync(resolvedRoot)) {
+    throw new Error(`Root directory does not exist: ${resolvedRoot}`);
+  }
+  const realRoot = realpathSync(resolvedRoot);
+  if (!existsSync(logicalTarget)) {
+    let probe = logicalTarget;
+    while (!existsSync(probe)) {
+      const parent = probe.replace(/[\\/][^\\/]+$/, '');
+      if (!parent || parent === probe) break;
+      probe = parent;
+    }
+    if (existsSync(probe)) {
+      const realProbe = realpathSync(probe);
+      assertPathInside(realRoot, realProbe);
+    }
+    return logicalTarget;
+  }
   const realTarget = realpathSync(logicalTarget);
   return assertPathInside(realRoot, realTarget);
 }

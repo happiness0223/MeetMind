@@ -1,12 +1,15 @@
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import {
   assertPathInside,
+  assertRealPathInside,
   maskSecretValue,
   redactSecrets,
   sanitizeCustomHeaders,
   sanitizeFilename,
   SecretVault,
-  validateBaseUrl,
   validateProviderBaseUrl,
   validateProviderBaseUrlWithDns,
 } from '../src/main/security/keystore';
@@ -105,27 +108,51 @@ describe('SecretVault & security utilities', () => {
     expect(clean).toContain('[REDACTED]');
   });
 
-  it('validates SSRF URL rules strictly', () => {
-    expect(validateBaseUrl('https://open.bigmodel.cn/api/paas/v4').ok).toBe(true);
-    expect(validateBaseUrl('http://127.0.0.1:11434/v1').ok).toBe(true);
-    expect(validateBaseUrl('http://localhost:1234/v1').ok).toBe(true);
-    expect(validateBaseUrl('http://[::1]:11434/v1').ok).toBe(true);
+  it('allows query parameters only when allowQuery: true while still rejecting fragments and private targets', async () => {
+    const signedUrl = new URL('/assets/model.onnx?X-Amz-Signature=abc123&expires=999', 'https://' + 'cdn.release.test').toString();
+    const fragUrl = new URL('/assets/model.onnx?sig=1#frag', 'https://' + 'cdn.release.test').toString();
 
-    expect(validateBaseUrl('http://example.com/v1').ok).toBe(false);
-    expect(validateBaseUrl('http://192.168.1.5:11434/v1').ok).toBe(false);
-    expect(validateBaseUrl('http://192.168.1.5:11434/v1', { allowInsecureLanHttp: true }).ok).toBe(true);
+    expect(validateProviderBaseUrl(signedUrl).ok).toBe(false);
+    expect(validateProviderBaseUrl(signedUrl, { allowQuery: true }).ok).toBe(true);
+    expect(validateProviderBaseUrl(fragUrl, { allowQuery: true }).ok).toBe(false);
 
-    expect(validateBaseUrl('file:///etc/passwd').ok).toBe(false);
-    expect(validateBaseUrl('data:text/plain;base64,abc').ok).toBe(false);
-    expect(validateBaseUrl('http://169.254.169.254/latest/meta-data').ok).toBe(false);
-    expect(validateBaseUrl('https://[fe81::1]/v1').ok).toBe(false);
-    expect(validateBaseUrl('https://[febf::1]/v1').ok).toBe(false);
-    expect(validateBaseUrl('https://[::ffff:169.254.169.254]/v1').ok).toBe(false);
-    expect(validateBaseUrl('https://[::ffff:0.0.0.0]/v1').ok).toBe(false);
-    expect(validateBaseUrl('http://0.0.0.0:11434/v1').ok).toBe(false);
-    expect(validateBaseUrl('https://user:pass@api.example.com/v1').ok).toBe(false);
-    expect(validateBaseUrl('https://api.example.com/v1?key=abc').ok).toBe(false);
-    expect(validateBaseUrl('https://api.example.com/v1#frag').ok).toBe(false);
+    const dnsOk = await validateProviderBaseUrlWithDns(signedUrl, {
+      allowQuery: true,
+      dnsLookup: async () => [{ address: '1.1.1.1', family: 4 }],
+    });
+    expect(dnsOk.ok).toBe(true);
+
+    const dnsBlocked = await validateProviderBaseUrlWithDns(signedUrl, {
+      allowQuery: true,
+      dnsLookup: async () => [{ address: '169.254.169.254', family: 4 }],
+    });
+    expect(dnsBlocked.ok).toBe(false);
+  });
+
+  it('enforces realpath symlink containment in assertRealPathInside', () => {
+    const base = mkdtempSync(join(tmpdir(), 'meetmind-realpath-'));
+    const outside = mkdtempSync(join(tmpdir(), 'meetmind-outside-'));
+    try {
+      const insideDir = join(base, 'm1');
+      mkdirSync(insideDir, { recursive: true });
+      const insideFile = join(insideDir, 'sys.wav');
+      writeFileSync(insideFile, 'ok');
+      expect(assertRealPathInside(base, insideFile)).toContain('sys.wav');
+
+      const secretFile = join(outside, 'secret.txt');
+      writeFileSync(secretFile, 'top-secret');
+      const escapeLink = join(insideDir, 'escape-dir');
+      symlinkSync(outside, escapeLink);
+      expect(() => assertRealPathInside(base, join(escapeLink, 'secret.txt'))).toThrow(
+        /Path traversal rejected/,
+      );
+      expect(() => assertRealPathInside(base, join(escapeLink, 'new-file.wav'))).toThrow(
+        /Path traversal rejected/,
+      );
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+      rmSync(outside, { recursive: true, force: true });
+    }
   });
 
   it('sanitizes filenames (including Windows reserved names) and enforces directory containment', () => {

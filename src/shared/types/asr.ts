@@ -52,6 +52,7 @@ export interface AsrProviderConfig {
 
 export interface LocalModelCompanionFile {
   filename: string;
+  sha256?: string;
   mirrors: LocalModelPack['mirrors'];
 }
 

@@ -191,6 +191,42 @@ function parseOutTimeMsFromProgress(fields: Record<string, string>): number | nu
   return null;
 }
 
+const DEFAULT_AUDIO_EXTRACT_TIMEOUT_MS = 15 * 60_000;
+const DEFAULT_VIDEO_REMUX_TIMEOUT_MS = 10 * 60_000;
+
+function createLinkedAbort(
+  parentSignal: AbortSignal | undefined,
+  timeoutMs: number,
+): { controller: AbortController; didTimeout: () => boolean; cleanup: () => void } {
+  const controller = new AbortController();
+  let timedOut = false;
+  const onParentAbort = (): void => {
+    controller.abort(parentSignal?.reason ?? 'USER_CANCELLED');
+  };
+  if (parentSignal) {
+    if (parentSignal.aborted) {
+      controller.abort(parentSignal.reason ?? 'USER_CANCELLED');
+    } else {
+      parentSignal.addEventListener('abort', onParentAbort, { once: true });
+    }
+  }
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort('FFMPEG_TIMEOUT');
+  }, timeoutMs);
+  timer.unref();
+  return {
+    controller,
+    didTimeout: () => timedOut,
+    cleanup: () => {
+      clearTimeout(timer);
+      if (parentSignal) {
+        parentSignal.removeEventListener('abort', onParentAbort);
+      }
+    },
+  };
+}
+
 export interface ImportLocalMediaDeps {
   db: DbAdapter;
   storageRoot: string;
@@ -198,6 +234,9 @@ export interface ImportLocalMediaDeps {
   isAsrConfigured?: () => boolean;
   isPackaged?: boolean;
   ffmpegPath?: string | null;
+  signal?: AbortSignal;
+  audioExtractTimeoutMs?: number;
+  videoRemuxTimeoutMs?: number;
   onProgress?: (event: ImportMediaProgressEvent) => void;
   now?: () => number;
 }
@@ -207,47 +246,65 @@ async function extractMono16kWav(input: {
   outputWavPath: string;
   ffmpegPath: string | null;
   expectedDurationMs: number | null;
+  signal?: AbortSignal;
+  timeoutMs?: number;
   onPct?: (pct: number) => void;
 }): Promise<number> {
-  const { sourcePath, outputWavPath, ffmpegPath, expectedDurationMs, onPct } = input;
+  const { sourcePath, outputWavPath, ffmpegPath, expectedDurationMs, signal, timeoutMs, onPct } = input;
+
+  if (signal?.aborted) {
+    throw new Error('导入已取消。');
+  }
 
   if (ffmpegPath) {
-    const handle = spawnFfmpeg({
-      ffmpegPath,
-      args: [
-        '-hide_banner',
-        '-y',
-        '-i',
-        sourcePath,
-        '-vn',
-        '-ac',
-        '1',
-        '-ar',
-        '16000',
-        '-c:a',
-        'pcm_s16le',
-        outputWavPath,
-      ],
-      onProgress: (fields) => {
-        if (!expectedDurationMs || expectedDurationMs <= 0) return;
-        const outMs = parseOutTimeMsFromProgress(fields);
-        if (outMs != null) {
-          const pct = Math.max(0, Math.min(99, Math.round((outMs / expectedDurationMs) * 100)));
-          onPct?.(pct);
-        }
-      },
-    });
-    const res = await handle.done;
-    if (res.code !== 0 || !existsSync(outputWavPath)) {
-      const noAudio = /does not contain any stream|Output file does not contain any stream|matches no streams/i.test(
-        res.stderr,
-      );
-      if (noAudio) {
-        throw new Error('该视频文件不包含有效音轨，无法进行语音转写。');
+    const linked = createLinkedAbort(signal, timeoutMs ?? DEFAULT_AUDIO_EXTRACT_TIMEOUT_MS);
+    try {
+      const handle = spawnFfmpeg({
+        ffmpegPath,
+        args: [
+          '-hide_banner',
+          '-y',
+          '-i',
+          sourcePath,
+          '-vn',
+          '-ac',
+          '1',
+          '-ar',
+          '16000',
+          '-c:a',
+          'pcm_s16le',
+          outputWavPath,
+        ],
+        signal: linked.controller.signal,
+        onProgress: (fields) => {
+          if (!expectedDurationMs || expectedDurationMs <= 0) return;
+          const outMs = parseOutTimeMsFromProgress(fields);
+          if (outMs != null) {
+            const pct = Math.max(0, Math.min(99, Math.round((outMs / expectedDurationMs) * 100)));
+            onPct?.(pct);
+          }
+        },
+      });
+      const res = await handle.done;
+      if (linked.didTimeout()) {
+        throw new Error('音频提取超时（FFmpeg 响应超限），已终止处理。');
       }
-      throw new Error(
-        `音频提取失败（FFmpeg 退出码 ${res.code ?? 'unknown'}）${res.stderr ? `：${res.stderr.split('\n').slice(-1)[0]}` : ''}`,
-      );
+      if (signal?.aborted) {
+        throw new Error('导入已取消。');
+      }
+      if (res.code !== 0 || !existsSync(outputWavPath)) {
+        const noAudio = /does not contain any stream|Output file does not contain any stream|matches no streams/i.test(
+          res.stderr,
+        );
+        if (noAudio) {
+          throw new Error('该视频文件不包含有效音轨，无法进行语音转写。');
+        }
+        throw new Error(
+          `音频提取失败（FFmpeg 退出码 ${res.code ?? 'unknown'}）${res.stderr ? `：${res.stderr.split('\n').slice(-1)[0]}` : ''}`,
+        );
+      }
+    } finally {
+      linked.cleanup();
     }
   } else {
     // Graceful fallback when FFmpeg is absent: accept already-compliant 16kHz mono PCM WAV directly.
@@ -277,14 +334,20 @@ async function prepareImportedVideoFile(input: {
   sourcePath: string;
   meetingDir: string;
   ffmpegPath: string | null;
+  signal?: AbortSignal;
+  timeoutMs?: number;
 }): Promise<string | null> {
-  const { sourcePath, meetingDir, ffmpegPath } = input;
+  const { sourcePath, meetingDir, ffmpegPath, signal, timeoutMs } = input;
+  if (signal?.aborted) {
+    throw new Error('导入已取消。');
+  }
   const ext = extname(sourcePath).toLowerCase();
   const remuxTarget = join(meetingDir, 'video.mp4');
 
   // Prefer fast lossless video-only MP4 remux with +faststart for instant scrubbing
   // (audio playback always uses the extracted 16kHz sys.wav track).
   if (ffmpegPath && (ext === '.mp4' || ext === '.m4v' || ext === '.mov' || ext === '.mkv')) {
+    const linked = createLinkedAbort(signal, timeoutMs ?? DEFAULT_VIDEO_REMUX_TIMEOUT_MS);
     try {
       const handle = spawnFfmpeg({
         ffmpegPath,
@@ -302,14 +365,22 @@ async function prepareImportedVideoFile(input: {
           '+faststart',
           remuxTarget,
         ],
+        signal: linked.controller.signal,
       });
       const res = await handle.done;
-      if (res.code === 0 && existsSync(remuxTarget) && statSync(remuxTarget).size > 0) {
+      if (signal?.aborted) {
+        await rm(remuxTarget, { force: true }).catch(() => undefined);
+        throw new Error('导入已取消。');
+      }
+      if (!linked.didTimeout() && res.code === 0 && existsSync(remuxTarget) && statSync(remuxTarget).size > 0) {
         return remuxTarget;
       }
       await rm(remuxTarget, { force: true }).catch(() => undefined);
-    } catch {
+    } catch (err) {
       await rm(remuxTarget, { force: true }).catch(() => undefined);
+      if (signal?.aborted) throw err;
+    } finally {
+      linked.cleanup();
     }
   }
 
@@ -381,6 +452,9 @@ export async function importLocalMediaFiles(
       emit('probing', 5);
       const probedMs = await probeMediaDurationMs(sourcePath, { ffmpegPath });
 
+      if (deps.signal?.aborted) {
+        throw new Error('导入已取消。');
+      }
       emit('extracting_audio', 12);
       const keepVideo = kind === 'video' && options.keepSourceVideo !== false;
       const durationMs = await extractMono16kWav({
@@ -388,6 +462,8 @@ export async function importLocalMediaFiles(
         outputWavPath: sysWavPath,
         ffmpegPath,
         expectedDurationMs: probedMs,
+        signal: deps.signal,
+        timeoutMs: deps.audioExtractTimeoutMs,
         onPct: (subPct) => {
           const scaled = keepVideo
             ? 12 + Math.round(subPct * 0.58)
@@ -403,10 +479,15 @@ export async function importLocalMediaFiles(
           sourcePath,
           meetingDir,
           ffmpegPath,
+          signal: deps.signal,
+          timeoutMs: deps.videoRemuxTimeoutMs,
         });
         if (videoAbs) {
           videoRelPath = toPosixRelative(deps.storageRoot, videoAbs);
         }
+      }
+      if (deps.signal?.aborted) {
+        throw new Error('导入已取消。');
       }
 
       emit('finalizing', 92);

@@ -132,8 +132,10 @@ let lastTrayIconVariant: TrayIconVariant | null = null;
 let trayIconsCache: Record<TrayIconVariant, Electron.NativeImage> | null = null;
 let isShuttingDownForQuit = false;
 let cspRegistered = false;
+const activeImportControllers = new Set<AbortController>();
 
 const HUD_TOGGLE_SHORTCUT = 'CommandOrControl+Shift+M';
+const BEFORE_QUIT_TIMEOUT_MS = 8_000;
 
 const PROD_CSP_HEADER =
   "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' meetmind-media: data: blob:; media-src 'self' meetmind-media: blob:; font-src 'self' data:; connect-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
@@ -686,11 +688,12 @@ function registerMediaProtocol(): void {
 // IPC Handlers
 // -----------------------------------------------------------------------------
 
+// Security: `storageRoot` is intentionally excluded from Renderer-driven `APP_UPDATE_SETTINGS`
+// and may ONLY be changed via the main-process native folder picker (`APP_SELECT_STORAGE_DIR`).
 const RecordingSettingsPatchSchema = z
   .object({
     defaultCaptureMode: z.enum(['video_audio', 'audio_only']).optional(),
     minDurationMs: z.number().int().min(1_000).max(3_600_000).optional(),
-    storageRoot: z.string().trim().min(1).max(1_024).optional(),
     videoRetentionDays: z.number().int().min(0).max(3_650).optional(),
     autoDetectEnabled: z.boolean().optional(),
     openAtLogin: z.boolean().optional(),
@@ -1148,18 +1151,25 @@ function registerIpcHandlers(): void {
         .parse(rawInput);
 
       const storageRoot = controller?.getSettings().storageRoot ?? defaultStorageRoot;
-      return importLocalMediaFiles(parsed, {
-        db,
-        storageRoot,
-        pipelineRunner: runner,
-        isAsrConfigured: () => asrProviderService?.isAsrConfigured() ?? false,
-        isPackaged: app.isPackaged,
-        onProgress: (progressEvt) => {
-          if (mainWindow && !mainWindow.isDestroyed()) {
-            mainWindow.webContents.send(IPC_CHANNELS.MEETINGS_IMPORT_PROGRESS, progressEvt);
-          }
-        },
-      });
+      const importAbort = new AbortController();
+      activeImportControllers.add(importAbort);
+      try {
+        return await importLocalMediaFiles(parsed, {
+          db,
+          storageRoot,
+          pipelineRunner: runner,
+          isAsrConfigured: () => asrProviderService?.isAsrConfigured() ?? false,
+          isPackaged: app.isPackaged,
+          signal: importAbort.signal,
+          onProgress: (progressEvt) => {
+            if (mainWindow && !mainWindow.isDestroyed()) {
+              mainWindow.webContents.send(IPC_CHANNELS.MEETINGS_IMPORT_PROGRESS, progressEvt);
+            }
+          },
+        });
+      } finally {
+        activeImportControllers.delete(importAbort);
+      }
     },
   );
 
@@ -1543,15 +1553,34 @@ if (!gotSingleInstanceLock) {
   });
 
   app.on('before-quit', (event) => {
-    if (isShuttingDownForQuit || (!controller && !pipelineRunner)) return;
+    if (isShuttingDownForQuit || (!controller && !pipelineRunner && activeImportControllers.size === 0)) {
+      return;
+    }
     isShuttingDownForQuit = true;
     event.preventDefault();
+    for (const importCtrl of activeImportControllers) {
+      importCtrl.abort('APP_QUIT');
+    }
+    activeImportControllers.clear();
     const stops: Array<Promise<void>> = [];
     retentionScheduler?.stop();
     localAsrWorkerClient?.shutdown();
     if (pipelineRunner) stops.push(pipelineRunner.stop());
     if (controller) stops.push(controller.shutdown());
-    void Promise.allSettled(stops).finally(() => {
+
+    let quitTimer: NodeJS.Timeout | null = null;
+    const timeoutGuard = new Promise<void>((resolveTimeout) => {
+      quitTimer = setTimeout(() => {
+        diagnosticLogger?.warn('Main', 'before-quit shutdown timed out; forcing app.quit()', {
+          timeoutMs: BEFORE_QUIT_TIMEOUT_MS,
+        });
+        resolveTimeout();
+      }, BEFORE_QUIT_TIMEOUT_MS);
+      quitTimer.unref();
+    });
+
+    void Promise.race([Promise.allSettled(stops), timeoutGuard]).finally(() => {
+      if (quitTimer) clearTimeout(quitTimer);
       app.quit();
     });
   });

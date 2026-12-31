@@ -2,6 +2,31 @@
 
 本文件记录 MeetMind 的版本迭代与重要修复。
 
+## [0.1.3] - 2026-12-31
+
+完成代码审查高优先级工程加固：打通 Lite 版模型预签名重定向下载并固化全部本地模型 SHA-256 校验，消除 ONNX Worker / FFmpeg 导入 / `WavWriter` 并发与资源释放隐患，收紧 `storageRoot` 写边界并清理遗留安全死代码。
+
+### Fixed
+- **打通 Lite 版模型下载预签名重定向并补齐 SHA-256 完整性校验**（`src/main/asr/model-downloader.ts`、`src/shared/presets/local-models.ts`、`src/shared/types/asr.ts`、`src/main/security/keystore.ts`）：
+  - 在 `validateProviderBaseUrl` / `validateProviderBaseUrlWithDns` 新增受控选项 `allowQuery`（默认 `false`），模型下载重定向校验显式开启 `allowQuery: true`，放行 GitHub Releases / CDN 预签名下载链接的 Query 参数，同时保留 `#fragment` 拦截与完整的 HTTPS / 私网 / 回环 / 云元数据 / DNS 重绑定 SSRF 防护。
+  - 为 `silero_vad`、`sensevoice_small_int8`（含伴随文件 `tokens.txt`）、`pyannote_seg_3`、`campp_speaker_sv` 全部 4 个本地模型固化真实 SHA-256 摘要；将校验时机统一移至解包后并同步校验伴随文件，确保 raw `.onnx` 与 `.zip` 镜像均能校验通过且阻断篡改产物。
+- **消除并发取消、子进程管道与退出挂起隐患**（`src/main/pipeline/local-asr-client.ts`、`src/main/pipeline/media-importer.ts`、`src/main/pipeline/ffmpeg-locator.ts`、`src/main/index.ts`）：
+  - 重构 `LocalAsrWorkerClient` 为 FIFO 队列模型：取消排队中任务不再误杀正在执行的 ONNX `UtilityProcess`；当前运行任务被取消或超时时仅拒绝该任务，并立即重启新 Worker 继续消费后续排队任务。
+  - 为本地音视频导入 `extractMono16kWav` / `prepareImportedVideoFile` 增加 `AbortSignal` 与分段超时保护（音频提取 15 分钟、视频封装 10 分钟），主进程在 `before-quit` 时主动中止所有进行中的导入任务。
+  - `spawnFfmpeg` 未使用的 `stdout` 由 `'pipe'` 改为 `'ignore'`，避免长视频处理时子进程 stdout 缓冲区写满阻塞。
+  - 为 `app.on('before-quit')` 增加 8 秒全局退出兜底超时，防止原生助手或后台任务异常挂起导致应用无法退出。
+- **将 `WavWriter` 磁盘 I/O 移出实时音频锁，修复静默看门狗回调重入**（`native/macos-helper/Sources/MeetMindHelper/WavWriter.swift`、`ProcessTapCapture.swift`）：
+  - `WavWriter` 所有 `Darwin.write` / `lseek` / `fsync` / `Darwin.close` 迁移至独立串行 `ioQueue`，`OSAllocatedUnfairLock` 仅保护内存状态并新增 16 MB 写缓冲背压上限；`finalize()` 通过 `ioQueue.sync` 安全排空刷盘。
+  - `ProcessTapCapture` 静默看门狗超时后改在 `DispatchQueue.global(qos: .userInitiated)` 异步触发 `onError`，避免在 `lifecycleQueue` 内同步重入导致死锁。
+
+### Security
+- **收紧 `storageRoot` 修改边界并清理遗留死代码**（`src/main/index.ts`、`src/main/security/keystore.ts`、`src/main/capture/media-protocol.ts`）：
+  - 从 `RecordingSettingsPatchSchema`（`APP_UPDATE_SETTINGS`）中移除 `storageRoot`，仅允许通过主进程原生目录选择器 `APP_SELECT_STORAGE_DIR` 修改存储根目录。
+  - 删除易被误用的旧版 `validateBaseUrl` 及相关未引用辅助函数；将 `assertRealPathInside`（含未创建路径的祖先目录符号链接越界校验）统一收敛至 `keystore.ts` 并由 `media-protocol.ts` 复用导出。
+
+### Tests
+- 新增 `tests/local-asr-client.test.ts`（3 项），更新 `tests/keystore.test.ts`、`tests/model-downloader.test.ts`、`tests/media-importer.test.ts`，覆盖预签名重定向、SHA-256 篡改拦截、符号链接越界防护、Worker 队列取消隔离与导入取消信号（全量 30 个测试文件 / 231 项用例全部通过，`tsc --noEmit` 与 Swift 6 Release 编译零错误）。
+
 ## [0.1.2] - 2026-12-31
 
 修复 `video_audio` 音视频录制在连续运行约 11 分钟后因 `MeetMindHelper` 栈溢出崩溃而断开的问题，并补齐异常退出诊断日志。

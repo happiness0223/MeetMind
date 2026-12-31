@@ -121,6 +121,7 @@ async function isZipArchiveFile(filePath: string): Promise<boolean> {
 export interface ModelDownloaderOptions {
   modelsRoot: string;
   bundledModelsRoot?: string;
+  packs?: readonly LocalModelPack[];
   fetchFn?: typeof fetch;
   dnsLookup?: DnsLookupFn;
   onProgress?: (event: AsrModelDownloadProgressEvent) => void;
@@ -307,6 +308,7 @@ export async function extractZipSafely(
 export class ModelDownloader {
   readonly modelsRoot: string;
   private readonly bundledModelsRoot?: string;
+  private readonly packs: readonly LocalModelPack[];
   private readonly fetchFn: typeof fetch;
   private readonly dnsLookup?: DnsLookupFn;
   private readonly onProgress?: (event: AsrModelDownloadProgressEvent) => void;
@@ -321,12 +323,17 @@ export class ModelDownloader {
   constructor(options: ModelDownloaderOptions) {
     this.modelsRoot = resolve(options.modelsRoot);
     this.bundledModelsRoot = options.bundledModelsRoot;
+    this.packs = options.packs ?? LOCAL_MODEL_PACKS;
     this.fetchFn = options.fetchFn ?? fetch;
     this.dnsLookup = options.dnsLookup;
     this.onProgress = options.onProgress;
     this.progressThrottleMs = options.progressThrottleMs ?? 200;
     this.checkDiskSpace = options.checkDiskSpace ?? defaultCheckDiskSpace;
     mkdirSync(this.modelsRoot, { recursive: true });
+  }
+
+  private findPack(modelId: LocalModelPack['id']): LocalModelPack | undefined {
+    return this.packs.find((p) => p.id === modelId) ?? findLocalModelPack(modelId);
   }
 
   getModelDir(modelId: LocalModelPack['id']): string {
@@ -458,7 +465,7 @@ export class ModelDownloader {
   }
 
   isModelInstalled(modelId: LocalModelPack['id']): boolean {
-    const pack = findLocalModelPack(modelId);
+    const pack = this.findPack(modelId);
     if (!pack) return false;
     if (this.getBundledFiles(modelId) !== null) {
       return true;
@@ -473,7 +480,7 @@ export class ModelDownloader {
   }
 
   listLocalModelStatuses(): LocalModelStatusView[] {
-    return LOCAL_MODEL_PACKS.map((pack): LocalModelStatusView => {
+    return this.packs.map((pack): LocalModelStatusView => {
       const bundledFiles = this.getBundledFiles(pack.id);
       const hasMirrors = this.hasOnlineMirrors(pack);
       const expectedSha = pack.sha256.trim().toLowerCase();
@@ -591,7 +598,7 @@ export class ModelDownloader {
   }
 
   deleteModel(modelId: LocalModelPack['id']): { deleted: boolean } {
-    const pack = findLocalModelPack(modelId);
+    const pack = this.findPack(modelId);
     if (!pack || !this.hasOnlineMirrors(pack)) {
       return { deleted: false };
     }
@@ -608,7 +615,7 @@ export class ModelDownloader {
     modelId: LocalModelPack['id'],
     preferredMirror: ModelDownloadMirror = 'auto',
   ): Promise<{ started: boolean }> {
-    const pack = findLocalModelPack(modelId);
+    const pack = this.findPack(modelId);
     if (!pack) {
       throw new Error(`Unknown model pack: ${modelId}`);
     }
@@ -682,34 +689,17 @@ export class ModelDownloader {
           abortController.signal,
         );
         downloadedCompleted = true;
-        this.emitProgress(
-          {
-            modelId: pack.id,
-            status: 'verifying',
-            downloadedBytes: downloaded.bytes,
-            totalBytes: downloaded.bytes,
-            percent: 96,
-            speedBytesPerSec: 0,
-            mirrorUsed: mirror.name,
-            updatedAt: Date.now(),
-          },
-          true,
-        );
-
-        const actualSha256 = await computeFileSha256(partPath);
-        const expectedSha256 = pack.sha256.trim().toLowerCase();
-        const shaVerified = Boolean(expectedSha256);
-        if (expectedSha256 && actualSha256.toLowerCase() !== expectedSha256) {
-          await unlink(partPath).catch(() => undefined);
-          await unlink(metaPath).catch(() => undefined);
-          throw new Error(`SHA-256 校验不匹配（期望 ${expectedSha256.slice(0, 12)}…，实际 ${actualSha256.slice(0, 12)}…）`);
-        }
-
         extractDir = join(stagingDir, `${pack.id}-extract-${Date.now()}-${randomUUID().slice(0, 8)}`);
         mkdirSync(extractDir, { recursive: true });
 
+        let mirrorPathname = mirror.url;
+        try {
+          mirrorPathname = new URL(mirror.url).pathname;
+        } catch {
+          // fallback to raw string
+        }
         const shouldUnzip =
-          mirror.url.toLowerCase().endsWith('.zip') || (await isZipArchiveFile(partPath));
+          mirrorPathname.toLowerCase().endsWith('.zip') || (await isZipArchiveFile(partPath));
         if (shouldUnzip) {
           this.emitProgress(
             {
@@ -717,7 +707,7 @@ export class ModelDownloader {
               status: 'extracting',
               downloadedBytes: downloaded.bytes,
               totalBytes: downloaded.bytes,
-              percent: 98,
+              percent: 96,
               speedBytesPerSec: 0,
               mirrorUsed: mirror.name,
               updatedAt: Date.now(),
@@ -726,7 +716,7 @@ export class ModelDownloader {
           );
           await extractZipSafely(partPath, extractDir, abortController.signal);
         } else {
-          const targetName = mirror.url.split('/').pop() || `${pack.id}.onnx`;
+          const targetName = mirrorPathname.split('/').pop() || `${pack.id}.onnx`;
           const safeName = assertSafeArchiveEntry(targetName);
           await rename(partPath, assertPathInside(extractDir, safeName));
         }
@@ -756,6 +746,51 @@ export class ModelDownloader {
           );
           totalInstalledBytes += cfBytes;
           downloadedCompanions.push(safeFilename);
+        }
+
+        this.emitProgress(
+          {
+            modelId: pack.id,
+            status: 'verifying',
+            downloadedBytes: totalInstalledBytes,
+            totalBytes: totalInstalledBytes,
+            percent: 98,
+            speedBytesPerSec: 0,
+            mirrorUsed: mirror.name,
+            updatedAt: Date.now(),
+          },
+          true,
+        );
+
+        // Verify canonical weight SHA-256 post-extraction so raw .onnx and .zip mirrors share one digest.
+        const primaryModelPath =
+          findFileRecursive(extractDir, (n) => n === 'model.int8.onnx') ??
+          findFileRecursive(extractDir, (n) => n.toLowerCase().endsWith('.onnx'));
+        if (!primaryModelPath) {
+          throw new Error('模型包中未找到有效的 .onnx 权重文件。');
+        }
+        const actualSha256 = await computeFileSha256(primaryModelPath);
+        const expectedSha256 = pack.sha256.trim().toLowerCase();
+        const shaVerified = Boolean(expectedSha256);
+        if (expectedSha256 && actualSha256.toLowerCase() !== expectedSha256) {
+          await unlink(partPath).catch(() => undefined);
+          await unlink(metaPath).catch(() => undefined);
+          throw new Error(`SHA-256 校验不匹配（期望 ${expectedSha256.slice(0, 12)}…，实际 ${actualSha256.slice(0, 12)}…）`);
+        }
+        for (const cf of companionFiles) {
+          const expectedCfSha = cf.sha256?.trim().toLowerCase();
+          if (!expectedCfSha) continue;
+          const safeFilename = assertSafeArchiveEntry(cf.filename);
+          const cfPath = findFileRecursive(extractDir, (name) => name === safeFilename);
+          if (!cfPath) {
+            throw new Error(`模型附加文件 ${safeFilename} 缺失。`);
+          }
+          const actualCfSha = await computeFileSha256(cfPath);
+          if (actualCfSha.toLowerCase() !== expectedCfSha) {
+            throw new Error(
+              `附加文件 ${safeFilename} SHA-256 校验不匹配（期望 ${expectedCfSha.slice(0, 12)}…，实际 ${actualCfSha.slice(0, 12)}…）`,
+            );
+          }
         }
 
         if (abortController.signal.aborted) return;
@@ -845,6 +880,7 @@ export class ModelDownloader {
     for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
       const check = await validateProviderBaseUrlWithDns(url, {
         isLocal: false,
+        allowQuery: true,
         dnsLookup: this.dnsLookup,
       });
       if (!check.ok) {

@@ -327,4 +327,36 @@ describe('inspectLocalMediaFiles & importLocalMediaFiles', () => {
 
     db.close();
   });
+
+  it('aborts import cleanly when AbortSignal is already aborted and leaves no DB record', async () => {
+    const dir = createTempDir();
+    const storageRoot = join(dir, 'meetings');
+    const db = new DbAdapter(join(dir, 'test-abort.db'));
+    db.seedBuiltins();
+
+    const wavPath = join(dir, '被取消的录音.wav');
+    writeTestMono16kWav(wavPath, 1);
+
+    const controller = new AbortController();
+    controller.abort(new Error('应用正在退出，取消导入'));
+
+    const result = await importLocalMediaFiles(
+      {
+        items: [{ filePath: wavPath, title: '被取消的录音' }],
+        options: { autoAnalyze: false },
+      },
+      {
+        db,
+        storageRoot,
+        ffmpegPath: null,
+        signal: controller.signal,
+      },
+    );
+
+    expect(result.imported).toHaveLength(0);
+    expect(result.failed).toHaveLength(1);
+    expect(db.listMeetings()).toHaveLength(0);
+
+    db.close();
+  });
 });

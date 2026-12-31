@@ -3,7 +3,8 @@ import Foundation
 import os
 
 /// Thread-safe streaming 16kHz mono 16-bit signed PCM (`pcm_s16le`) WAV writer.
-/// Writes a 44-byte placeholder header on open, streams PCM samples, tracks RMS dBFS,
+/// Writes a 44-byte placeholder header on open, streams PCM samples on a dedicated serial I/O queue
+/// (never performing blocking disk I/O inside `OSAllocatedUnfairLock`), tracks RMS dBFS,
 /// firstFrameOffsetMs, and 30s drift checkpoints, then patches exact RIFF/data sizes + fsync on finalize.
 public final class WavWriter: @unchecked Sendable {
     public typealias WriteErrorHandler = @Sendable (_ code: String, _ message: String) -> Void
@@ -12,9 +13,11 @@ public final class WavWriter: @unchecked Sendable {
     public static let channels: Int = 1
     public static let bitsPerSample: Int = 16
     public static let headerSize: Int = 44
+    /// Cap queued-but-unflushed PCM bytes (~16 MB ≈ 8.5 minutes of 16kHz mono PCM)
+    /// so an indefinitely stalled filesystem cannot cause unbounded memory growth.
+    private static let maxPendingWriteBytes: Int = 16 * 1024 * 1024
 
     private struct State {
-        var fd: Int32
         var isFinalized: Bool = false
         var totalSamples: Int64 = 0
         var firstFrameOffsetMs: Int64?
@@ -24,6 +27,7 @@ public final class WavWriter: @unchecked Sendable {
         var latestRmsDb: Double = -60.0
         var lastSampleMonotonicNs: UInt64 = 0
         var reportedWriteError: Bool = false
+        var pendingWriteBytes: Int = 0
     }
 
     public let fileURL: URL
@@ -31,6 +35,9 @@ public final class WavWriter: @unchecked Sendable {
     private let t0MonotonicNs: UInt64
     private let onWriteError: WriteErrorHandler?
     private let lock: OSAllocatedUnfairLock<State>
+    private let ioQueue: DispatchQueue
+    /// Exclusively accessed on `ioQueue` after `init`.
+    private var fd: Int32
 
     public init(
         fileURL: URL,
@@ -42,9 +49,10 @@ public final class WavWriter: @unchecked Sendable {
         self.relPath = relPath
         self.t0MonotonicNs = t0MonotonicNs
         self.onWriteError = onWriteError
+        self.ioQueue = DispatchQueue(label: "com.meetmind.helper.wavwriter.\(relPath)", qos: .utility)
 
-        let fd = open(fileURL.path, O_CREAT | O_TRUNC | O_RDWR | O_NOFOLLOW, S_IRUSR | S_IWUSR)
-        if fd < 0 {
+        let openedFd = open(fileURL.path, O_CREAT | O_TRUNC | O_RDWR | O_NOFOLLOW, S_IRUSR | S_IWUSR)
+        if openedFd < 0 {
             throw NSError(
                 domain: NSPOSIXErrorDomain,
                 code: Int(errno),
@@ -53,10 +61,10 @@ public final class WavWriter: @unchecked Sendable {
         }
 
         let header = Self.makeWavHeader(dataBytes: 0)
-        let written = Self.writeAll(fd: fd, bytes: header)
+        let written = Self.writeAll(fd: openedFd, bytes: header)
         if written.bytesWritten != Self.headerSize {
             let err = written.errnoCode
-            Darwin.close(fd)
+            Darwin.close(openedFd)
             throw NSError(
                 domain: NSPOSIXErrorDomain,
                 code: Int(err),
@@ -64,7 +72,8 @@ public final class WavWriter: @unchecked Sendable {
             )
         }
 
-        self.lock = OSAllocatedUnfairLock(initialState: State(fd: fd))
+        self.fd = openedFd
+        self.lock = OSAllocatedUnfairLock(initialState: State())
     }
 
     deinit {
@@ -72,20 +81,55 @@ public final class WavWriter: @unchecked Sendable {
     }
 
     /// Appends 16kHz mono Int16 PCM samples and updates RMS dBFS + 30s drift checkpoints.
+    /// Non-blocking on real-time audio callbacks: disk writes run asynchronously on `ioQueue`.
     public func writeSamples(_ samples: [Int16], nowMonotonicNs: UInt64 = OutgoingEvent.monotonicNowNs()) {
         guard !samples.isEmpty else { return }
         let rmsDb = AudioResampler.computeRmsDb(samples: samples)
+        let byteCount = samples.count * MemoryLayout<Int16>.size
 
-        let pendingError: (code: String, message: String)? = lock.withLock { state in
-            guard !state.isFinalized, state.fd >= 0 else { return nil }
+        let gate: (accepted: Bool, overflowError: (code: String, message: String)?) = lock.withLock { state in
+            guard !state.isFinalized else { return (false, nil) }
+            state.latestRmsDb = rmsDb
+            state.lastSampleMonotonicNs = nowMonotonicNs
 
-            let byteCount = samples.count * MemoryLayout<Int16>.size
+            if state.pendingWriteBytes + byteCount > Self.maxPendingWriteBytes {
+                if !state.reportedWriteError {
+                    state.reportedWriteError = true
+                    return (
+                        false,
+                        (
+                            code: "DISK_FULL",
+                            message: "Audio write buffer saturated while writing \(relPath); disk I/O may be stalled."
+                        )
+                    )
+                }
+                return (false, nil)
+            }
+            state.pendingWriteBytes += byteCount
+            return (true, nil)
+        }
+
+        if let overflowError = gate.overflowError {
+            onWriteError?(overflowError.code, overflowError.message)
+        }
+        guard gate.accepted else { return }
+
+        ioQueue.async { [self] in
+            defer {
+                self.lock.withLock { state in
+                    state.pendingWriteBytes = max(0, state.pendingWriteBytes - byteCount)
+                }
+            }
+
+            let activeFd = self.fd
+            guard activeFd >= 0 else { return }
+
             var writtenTotal = 0
             var writeErrno: Int32 = 0
             samples.withUnsafeBytes { raw in
                 guard let base = raw.baseAddress else { return }
                 while writtenTotal < byteCount {
-                    let n = Darwin.write(state.fd, base.advanced(by: writtenTotal), byteCount - writtenTotal)
+                    let n = Darwin.write(activeFd, base.advanced(by: writtenTotal), byteCount - writtenTotal)
                     if n > 0 {
                         writtenTotal += n
                     } else if n < 0 && errno == EINTR {
@@ -99,51 +143,53 @@ public final class WavWriter: @unchecked Sendable {
 
             // Guard against odd-byte short writes shifting all subsequent Int16 PCM samples.
             if writtenTotal % MemoryLayout<Int16>.size != 0 {
-                _ = lseek(state.fd, -1, SEEK_CUR)
+                _ = lseek(activeFd, -1, SEEK_CUR)
                 writtenTotal -= 1
             }
 
-            let samplesWritten = Int64(writtenTotal / MemoryLayout<Int16>.size)
-            if samplesWritten > 0 {
-                if state.firstFrameOffsetMs == nil {
-                    let offsetNs = nowMonotonicNs >= t0MonotonicNs ? (nowMonotonicNs - t0MonotonicNs) : 0
-                    state.firstFrameOffsetMs = Int64(offsetNs / 1_000_000)
-                    state.firstFrameMonotonicNs = nowMonotonicNs
-                    state.lastCheckpointMonotonicNs = nowMonotonicNs
-                }
-                state.totalSamples += samplesWritten
-                state.latestRmsDb = rmsDb
-                state.lastSampleMonotonicNs = nowMonotonicNs
+            let finalWrittenTotal = writtenTotal
+            let finalWriteErrno = writeErrno
+            let samplesWritten = Int64(finalWrittenTotal / MemoryLayout<Int16>.size)
+            let pendingError: (code: String, message: String)? = self.lock.withLock { state in
+                if samplesWritten > 0 {
+                    if state.firstFrameOffsetMs == nil {
+                        let offsetNs = nowMonotonicNs >= self.t0MonotonicNs ? (nowMonotonicNs - self.t0MonotonicNs) : 0
+                        state.firstFrameOffsetMs = Int64(offsetNs / 1_000_000)
+                        state.firstFrameMonotonicNs = nowMonotonicNs
+                        state.lastCheckpointMonotonicNs = nowMonotonicNs
+                    }
+                    state.totalSamples += samplesWritten
 
-                // Sample drift checkpoint every 30 seconds.
-                if nowMonotonicNs >= state.lastCheckpointMonotonicNs,
-                   (nowMonotonicNs - state.lastCheckpointMonotonicNs) >= 30_000_000_000
-                {
-                    let elapsedMs = nowMonotonicNs >= t0MonotonicNs ? Int64((nowMonotonicNs - t0MonotonicNs) / 1_000_000) : 0
-                    state.driftCheckpoints.append(
-                        DriftCheckpoint(
-                            monotonicNs: String(nowMonotonicNs),
-                            sampleCount: state.totalSamples,
-                            elapsedMs: elapsedMs
+                    // Sample drift checkpoint every 30 seconds.
+                    if nowMonotonicNs >= state.lastCheckpointMonotonicNs,
+                       (nowMonotonicNs - state.lastCheckpointMonotonicNs) >= 30_000_000_000
+                    {
+                        let elapsedMs = nowMonotonicNs >= self.t0MonotonicNs ? Int64((nowMonotonicNs - self.t0MonotonicNs) / 1_000_000) : 0
+                        state.driftCheckpoints.append(
+                            DriftCheckpoint(
+                                monotonicNs: String(nowMonotonicNs),
+                                sampleCount: state.totalSamples,
+                                elapsedMs: elapsedMs
+                            )
                         )
-                    )
-                    state.lastCheckpointMonotonicNs = nowMonotonicNs
+                        state.lastCheckpointMonotonicNs = nowMonotonicNs
+                    }
                 }
+
+                if finalWrittenTotal < byteCount && !state.reportedWriteError {
+                    state.reportedWriteError = true
+                    let isDiskFull = finalWriteErrno == ENOSPC || finalWriteErrno == EDQUOT
+                    return (
+                        code: isDiskFull ? "DISK_FULL" : "DEVICE_ERROR",
+                        message: "Failed to write audio data to \(self.relPath) (errno=\(finalWriteErrno))."
+                    )
+                }
+                return nil
             }
 
-            if writtenTotal < byteCount && !state.reportedWriteError {
-                state.reportedWriteError = true
-                let isDiskFull = writeErrno == ENOSPC || writeErrno == EDQUOT
-                return (
-                    code: isDiskFull ? "DISK_FULL" : "DEVICE_ERROR",
-                    message: "Failed to write audio data to \(relPath) (errno=\(writeErrno))."
-                )
+            if let pendingError {
+                self.onWriteError?(pendingError.code, pendingError.message)
             }
-            return nil
-        }
-
-        if let pendingError {
-            onWriteError?(pendingError.code, pendingError.message)
         }
     }
 
@@ -189,52 +235,59 @@ public final class WavWriter: @unchecked Sendable {
         lock.withLock { $0.totalSamples }
     }
 
-    /// Patches the exact RIFF and data chunk sizes, fsyncs, and closes the file descriptor. Idempotent.
+    /// Drains all queued sample writes, patches the exact RIFF and data chunk sizes, fsyncs, and closes the fd. Idempotent.
     public func finalize() {
-        let errorToReport: (code: String, message: String)? = lock.withLock { state in
-            guard !state.isFinalized else { return nil }
+        let shouldFinalize: Bool = lock.withLock { state in
+            guard !state.isFinalized else { return false }
             state.isFinalized = true
-            guard state.fd >= 0 else { return nil }
+            return true
+        }
+        guard shouldFinalize else { return }
 
-            let dataBytes64 = state.totalSamples * Int64(MemoryLayout<Int16>.size)
+        let errorToReport: (code: String, message: String)? = ioQueue.sync {
+            let activeFd = self.fd
+            guard activeFd >= 0 else { return nil }
+
+            let totalSamples = self.lock.withLock { $0.totalSamples }
+            let dataBytes64 = totalSamples * Int64(MemoryLayout<Int16>.size)
             let clampedDataBytes = UInt32(min(dataBytes64, Int64(UInt32.max - 36)))
             let header = Self.makeWavHeader(dataBytes: clampedDataBytes)
 
             var pendingErr: (code: String, message: String)?
-            if lseek(state.fd, 0, SEEK_SET) != 0 {
+            if lseek(activeFd, 0, SEEK_SET) != 0 {
                 let err = errno
-                if !state.reportedWriteError {
-                    state.reportedWriteError = true
-                    pendingErr = ("DEVICE_ERROR", "Failed to seek WAV header for \(relPath) (errno=\(err)).")
-                }
+                pendingErr = ("DEVICE_ERROR", "Failed to seek WAV header for \(self.relPath) (errno=\(err)).")
             } else {
-                let headerRes = Self.writeAll(fd: state.fd, bytes: header)
-                if headerRes.bytesWritten != Self.headerSize, !state.reportedWriteError {
-                    state.reportedWriteError = true
+                let headerRes = Self.writeAll(fd: activeFd, bytes: header)
+                if headerRes.bytesWritten != Self.headerSize {
                     let isDiskFull = headerRes.errnoCode == ENOSPC || headerRes.errnoCode == EDQUOT
                     pendingErr = (
                         isDiskFull ? "DISK_FULL" : "DEVICE_ERROR",
-                        "Failed to patch WAV header for \(relPath) (errno=\(headerRes.errnoCode))."
+                        "Failed to patch WAV header for \(self.relPath) (errno=\(headerRes.errnoCode))."
                     )
                 }
             }
 
-            if fsync(state.fd) != 0, !state.reportedWriteError {
+            if fsync(activeFd) != 0, pendingErr == nil {
                 let err = errno
-                state.reportedWriteError = true
                 let isDiskFull = err == ENOSPC || err == EDQUOT
                 pendingErr = (
                     isDiskFull ? "DISK_FULL" : "DEVICE_ERROR",
-                    "Failed to fsync WAV file \(relPath) (errno=\(err))."
+                    "Failed to fsync WAV file \(self.relPath) (errno=\(err))."
                 )
             }
-            if Darwin.close(state.fd) != 0, pendingErr == nil, !state.reportedWriteError {
+            if Darwin.close(activeFd) != 0, pendingErr == nil {
                 let err = errno
-                state.reportedWriteError = true
-                pendingErr = ("DEVICE_ERROR", "Failed to close WAV file \(relPath) (errno=\(err)).")
+                pendingErr = ("DEVICE_ERROR", "Failed to close WAV file \(self.relPath) (errno=\(err)).")
             }
-            state.fd = -1
-            return pendingErr
+            self.fd = -1
+
+            guard let err = pendingErr else { return nil }
+            return self.lock.withLock { state in
+                guard !state.reportedWriteError else { return nil }
+                state.reportedWriteError = true
+                return err
+            }
         }
 
         if let errorToReport {

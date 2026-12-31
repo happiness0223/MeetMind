@@ -78,11 +78,29 @@ export interface LocalAsrWorkerResponse {
   vadSegments?: Array<{ startMs: number; endMs: number }>;
 }
 
-interface PendingHandler {
+export interface WorkerProcessLike {
+  on(event: 'message', listener: (msg: LocalAsrWorkerResponse) => void): unknown;
+  on(event: 'exit', listener: (code: number) => void): unknown;
+  postMessage(message: unknown): void;
+  kill(): boolean | void;
+}
+
+export interface LocalAsrWorkerClientOptions {
+  forkWorker?: (workerPath: string, env: NodeJS.ProcessEnv) => WorkerProcessLike;
+  idleShutdownMs?: number;
+}
+
+interface QueuedRequest {
+  reqId: string;
+  payload: Record<string, unknown>;
+  idleTimeoutMs: number;
+  signal?: AbortSignal;
+  onMessage?: (msg: LocalAsrWorkerResponse) => void;
   resolve: (msg: LocalAsrWorkerResponse) => void;
   reject: (err: Error) => void;
-  onMessage?: (msg: LocalAsrWorkerResponse) => void;
-  touchActivity?: () => void;
+  onAbort?: () => void;
+  timeoutTimer: NodeJS.Timeout | null;
+  settled: boolean;
 }
 
 function makeAbortError(): Error {
@@ -91,14 +109,31 @@ function makeAbortError(): Error {
   return err;
 }
 
+function defaultForkWorker(workerPath: string, env: NodeJS.ProcessEnv): UtilityProcess {
+  return utilityProcess.fork(workerPath, [], { env });
+}
+
 /**
  * Manages a short-lived Electron `utilityProcess` running `workers/asr-worker.js`.
  * Caps ONNX threads via `min(4, max(2, cpus - 2))` and exits after 10s idle to reclaim 1-3 GB RAM.
+ *
+ * Requests are serialized in a FIFO queue because ONNX inference runs synchronously on the worker's
+ * event loop. Cancelling or timing out a single request only rejects that request:
+ * - Queued requests are removed without disturbing the active worker.
+ * - Active requests terminate the stuck worker and immediately respawn a clean worker for queued tasks.
  */
 export class LocalAsrWorkerClient {
-  private child: UtilityProcess | null = null;
+  private child: WorkerProcessLike | null = null;
   private idleTimer: NodeJS.Timeout | null = null;
-  private readonly pending = new Map<string, PendingHandler>();
+  private active: QueuedRequest | null = null;
+  private readonly queue: QueuedRequest[] = [];
+  private readonly forkWorker: (workerPath: string, env: NodeJS.ProcessEnv) => WorkerProcessLike;
+  private readonly idleShutdownMs: number;
+
+  constructor(options: LocalAsrWorkerClientOptions = {}) {
+    this.forkWorker = options.forkWorker ?? defaultForkWorker;
+    this.idleShutdownMs = options.idleShutdownMs ?? IDLE_SHUTDOWN_MS;
+  }
 
   private clearIdleTimer(): void {
     if (this.idleTimer) {
@@ -109,62 +144,149 @@ export class LocalAsrWorkerClient {
 
   private scheduleIdleShutdown(): void {
     this.clearIdleTimer();
-    if (this.pending.size > 0) return;
+    if (this.active || this.queue.length > 0) return;
     this.idleTimer = setTimeout(() => {
-      if (this.pending.size === 0) {
-        this.shutdown();
+      if (!this.active && this.queue.length === 0) {
+        this.terminateChildOnly();
       }
-    }, IDLE_SHUTDOWN_MS);
+    }, this.idleShutdownMs);
     this.idleTimer.unref();
   }
 
-  private ensureSpawned(): UtilityProcess {
+  private cleanupRequest(req: QueuedRequest): void {
+    if (req.timeoutTimer) {
+      clearTimeout(req.timeoutTimer);
+      req.timeoutTimer = null;
+    }
+    if (req.signal && req.onAbort) {
+      req.signal.removeEventListener('abort', req.onAbort);
+    }
+  }
+
+  private terminateChildOnly(): void {
+    this.clearIdleTimer();
+    const child = this.child;
+    this.child = null;
+    if (!child) return;
+    try {
+      child.postMessage({ reqId: 'shutdown', type: 'shutdown' });
+    } catch {
+      // ignore
+    }
+    setTimeout(() => {
+      try {
+        child.kill();
+      } catch {
+        // ignore
+      }
+    }, 1_500).unref();
+  }
+
+  private ensureSpawned(): WorkerProcessLike {
     if (this.child) return this.child;
     const cfg = buildUtilityProcessAsrConfig(cpus().length);
     const workerPath = join(__dirname, 'workers/asr-worker.js');
-    const child = utilityProcess.fork(workerPath, [], {
-      env: {
-        ...process.env,
-        OMP_NUM_THREADS: String(cfg.maxOnnxThreads),
-        ORT_NUM_THREADS: String(cfg.maxOnnxThreads),
-        MKL_NUM_THREADS: String(cfg.maxOnnxThreads),
-      },
+    const child = this.forkWorker(workerPath, {
+      ...process.env,
+      OMP_NUM_THREADS: String(cfg.maxOnnxThreads),
+      ORT_NUM_THREADS: String(cfg.maxOnnxThreads),
+      MKL_NUM_THREADS: String(cfg.maxOnnxThreads),
     });
     this.child = child;
 
     child.on('message', (msg: LocalAsrWorkerResponse) => {
+      if (this.child !== child) return;
       if (!msg?.reqId) return;
-      const handler = this.pending.get(msg.reqId);
-      if (!handler) return;
+      const current = this.active;
+      if (!current || current.reqId !== msg.reqId || current.settled) return;
 
       if (msg.type === 'sensevoice_item' || msg.type === 'progress') {
-        handler.touchActivity?.();
-        handler.onMessage?.(msg);
+        this.resetActiveTimer(current);
+        current.onMessage?.(msg);
         return;
       }
 
-      this.pending.delete(msg.reqId);
+      current.settled = true;
+      this.active = null;
+      this.cleanupRequest(current);
       if (msg.type === 'error') {
-        handler.reject(new Error(`${msg.code ?? 'WORKER_ERROR'}: ${msg.message ?? 'unknown'}`));
+        current.reject(new Error(`${msg.code ?? 'WORKER_ERROR'}: ${msg.message ?? 'unknown'}`));
       } else {
-        handler.resolve(msg);
+        current.resolve(msg);
       }
-      if (this.pending.size === 0) {
-        this.scheduleIdleShutdown();
-      }
+      this.pumpQueue();
     });
 
     child.on('exit', (code) => {
-      if (this.child === child) {
-        this.child = null;
-        this.clearIdleTimer();
+      if (this.child !== child) return;
+      this.child = null;
+      this.clearIdleTimer();
+
+      const current = this.active;
+      if (current && !current.settled) {
+        current.settled = true;
+        this.active = null;
+        this.cleanupRequest(current);
+        current.reject(new Error(`UTILITY_PROCESS_CRASH: asr-worker exited with code ${code}`));
       }
-      const err = new Error(`UTILITY_PROCESS_CRASH: asr-worker exited with code ${code}`);
-      for (const p of this.pending.values()) p.reject(err);
-      this.pending.clear();
+      // Continue processing any queued requests on a fresh worker rather than failing them collaterally.
+      this.pumpQueue();
     });
 
     return child;
+  }
+
+  private resetActiveTimer(req: QueuedRequest): void {
+    if (req.timeoutTimer) {
+      clearTimeout(req.timeoutTimer);
+      req.timeoutTimer = null;
+    }
+    req.timeoutTimer = setTimeout(() => {
+      if (req.settled || this.active !== req) return;
+      req.settled = true;
+      this.active = null;
+      this.cleanupRequest(req);
+      // Terminate stuck CPU-bound worker, reject ONLY this request, then continue queue.
+      this.terminateChildOnly();
+      req.reject(
+        new Error(`WORKER_TIMEOUT: asr-worker request timed out after ${req.idleTimeoutMs}ms`),
+      );
+      this.pumpQueue();
+    }, req.idleTimeoutMs);
+    req.timeoutTimer.unref();
+  }
+
+  private pumpQueue(): void {
+    if (this.active) return;
+
+    while (this.queue.length > 0) {
+      const next = this.queue.shift()!;
+      if (next.settled) continue;
+      if (next.signal?.aborted) {
+        next.settled = true;
+        this.cleanupRequest(next);
+        next.reject(makeAbortError());
+        continue;
+      }
+
+      this.clearIdleTimer();
+      this.active = next;
+      const child = this.ensureSpawned();
+      this.resetActiveTimer(next);
+
+      try {
+        child.postMessage({ ...next.payload, reqId: next.reqId });
+        return;
+      } catch (err) {
+        next.settled = true;
+        this.active = null;
+        this.cleanupRequest(next);
+        next.reject(err instanceof Error ? err : new Error(String(err)));
+        // Continue loop to dispatch remaining queued requests.
+      }
+    }
+
+    this.scheduleIdleShutdown();
   }
 
   private sendRequest(
@@ -178,81 +300,50 @@ export class LocalAsrWorkerClient {
     if (opts?.signal?.aborted) {
       return Promise.reject(makeAbortError());
     }
-    this.clearIdleTimer();
-    const child = this.ensureSpawned();
     const reqId = `req-${randomUUID().slice(0, 8)}`;
     const idleTimeoutMs = opts?.idleTimeoutMs ?? DEFAULT_TASK_IDLE_TIMEOUT_MS;
 
     return new Promise<LocalAsrWorkerResponse>((resolvePromise, rejectPromise) => {
-      let timeoutTimer: NodeJS.Timeout | null = null;
-
-      const clearReqTimer = (): void => {
-        if (timeoutTimer) {
-          clearTimeout(timeoutTimer);
-          timeoutTimer = null;
-        }
+      const req: QueuedRequest = {
+        reqId,
+        payload,
+        idleTimeoutMs,
+        signal: opts?.signal,
+        onMessage: opts?.onMessage,
+        resolve: resolvePromise,
+        reject: rejectPromise,
+        timeoutTimer: null,
+        settled: false,
       };
 
-      const cleanupAbort = (): void => {
-        clearReqTimer();
-        if (opts?.signal && onAbort) {
-          opts.signal.removeEventListener('abort', onAbort);
-        }
-      };
+      if (opts?.signal) {
+        const onAbort = (): void => {
+          if (req.settled) return;
+          req.settled = true;
+          this.cleanupRequest(req);
 
-      const resetReqTimer = (): void => {
-        clearReqTimer();
-        timeoutTimer = setTimeout(() => {
-          if (!this.pending.has(reqId)) return;
-          this.pending.delete(reqId);
-          cleanupAbort();
-          rejectPromise(new Error(`WORKER_TIMEOUT: asr-worker request timed out after ${idleTimeoutMs}ms`));
-          this.shutdown();
-        }, idleTimeoutMs);
-        timeoutTimer.unref();
-      };
-
-      const onAbort = opts?.signal
-        ? (): void => {
-            if (!this.pending.has(reqId)) return;
-            this.pending.delete(reqId);
-            cleanupAbort();
-            rejectPromise(makeAbortError());
-            // Terminate CPU-bound worker immediately on cancellation.
-            this.shutdown();
+          if (this.active === req) {
+            this.active = null;
+            // Terminate CPU-bound worker immediately on active request cancellation,
+            // without rejecting other queued requests.
+            this.terminateChildOnly();
+            req.reject(makeAbortError());
+            this.pumpQueue();
+          } else {
+            const idx = this.queue.indexOf(req);
+            if (idx >= 0) this.queue.splice(idx, 1);
+            req.reject(makeAbortError());
+            if (!this.active && this.queue.length === 0) {
+              this.scheduleIdleShutdown();
+            }
           }
-        : undefined;
-
-      if (opts?.signal && onAbort) {
+        };
+        req.onAbort = onAbort;
         opts.signal.addEventListener('abort', onAbort, { once: true });
       }
 
-      this.pending.set(reqId, {
-        resolve: (msg) => {
-          cleanupAbort();
-          resolvePromise(msg);
-        },
-        reject: (err) => {
-          cleanupAbort();
-          rejectPromise(err);
-        },
-        onMessage: opts?.onMessage,
-        touchActivity: resetReqTimer,
-      });
-      resetReqTimer();
-
-      try {
-        child.postMessage({ ...payload, reqId });
-      } catch (err) {
-        this.pending.delete(reqId);
-        cleanupAbort();
-        if (this.pending.size === 0) this.scheduleIdleShutdown();
-        rejectPromise(err instanceof Error ? err : new Error(String(err)));
-      }
-    }).finally(() => {
-      if (this.pending.size === 0) {
-        this.scheduleIdleShutdown();
-      }
+      this.queue.push(req);
+      this.pumpQueue();
     });
   }
 
@@ -408,30 +499,22 @@ export class LocalAsrWorkerClient {
   }
 
   shutdown(): void {
-    this.clearIdleTimer();
-    const child = this.child;
-    this.child = null;
-
-    if (this.pending.size > 0) {
-      const abortErr = makeAbortError();
-      for (const p of this.pending.values()) {
-        p.reject(abortErr);
-      }
-      this.pending.clear();
+    const abortErr = makeAbortError();
+    if (this.active && !this.active.settled) {
+      const current = this.active;
+      this.active = null;
+      current.settled = true;
+      this.cleanupRequest(current);
+      current.reject(abortErr);
     }
-
-    if (!child) return;
-    try {
-      child.postMessage({ reqId: 'shutdown', type: 'shutdown' });
-    } catch {
-      // ignore
-    }
-    setTimeout(() => {
-      try {
-        child.kill();
-      } catch {
-        // ignore
+    while (this.queue.length > 0) {
+      const queued = this.queue.shift()!;
+      if (!queued.settled) {
+        queued.settled = true;
+        this.cleanupRequest(queued);
+        queued.reject(abortErr);
       }
-    }, 1_500).unref();
+    }
+    this.terminateChildOnly();
   }
 }

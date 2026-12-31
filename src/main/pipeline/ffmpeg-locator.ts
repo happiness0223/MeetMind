@@ -317,7 +317,7 @@ export function spawnFfmpeg(options: SpawnFfmpegOptions): RunningFfmpegHandle {
   const child = spawn(options.ffmpegPath, args, {
     shell: false,
     windowsHide: true,
-    stdio: usePipe3 ? ['ignore', 'pipe', 'pipe', 'pipe'] : ['ignore', 'pipe', 'pipe'],
+    stdio: usePipe3 ? ['ignore', 'ignore', 'pipe', 'pipe'] : ['ignore', 'ignore', 'pipe'],
   });
 
   let killTimer: NodeJS.Timeout | null = null;
