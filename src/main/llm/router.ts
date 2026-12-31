@@ -844,6 +844,23 @@ function dedupeDiscoveredModels(models: DiscoveredModel[]): DiscoveredModel[] {
   return unique;
 }
 
+function detectOpenAiModelVision(item: Record<string, unknown>): boolean | undefined {
+  const arch = item.architecture;
+  if (arch && typeof arch === 'object') {
+    const archObj = arch as Record<string, unknown>;
+    if (Array.isArray(archObj.input_modalities)) {
+      return archObj.input_modalities.some(
+        (m) => typeof m === 'string' && m.toLowerCase() === 'image',
+      );
+    }
+    if (typeof archObj.modality === 'string') {
+      const inputPart = archObj.modality.toLowerCase().split('->')[0] ?? '';
+      if (inputPart) return inputPart.includes('image');
+    }
+  }
+  return undefined;
+}
+
 function parseOpenAiModelListPayload(json: Record<string, unknown> | null): DiscoveredModel[] | null {
   if (!json) return null;
 
@@ -867,7 +884,13 @@ function parseOpenAiModelListPayload(json: Record<string, unknown> | null): Disc
           : typeof item.context_window === 'number'
             ? item.context_window
             : undefined;
-      models.push({ modelId: id, displayName, contextWindow });
+      const supportsVision = detectOpenAiModelVision(item);
+      models.push({
+        modelId: id,
+        displayName,
+        contextWindow,
+        ...(supportsVision !== undefined ? { supportsVision } : {}),
+      });
     }
     return dedupeDiscoveredModels(models);
   }
@@ -1737,54 +1760,61 @@ export class GeminiNativeAdapter implements LlmAdapter {
       {},
       provider.apiKey ? { name: 'x-goog-api-key', value: provider.apiKey } : undefined,
     );
-    const { response: res, guard } = await safeLlmFetch(
-      base,
-      '/models',
-      undefined,
-      { method: 'GET', headers },
-      { isLocal: Boolean(provider.isLocal) },
-      provider.ttfbTimeoutMs,
-      signal,
-      this.options,
-    );
-    let rawText: string;
-    let json: Record<string, unknown> | null;
-    try {
-      const payload = await readResponsePayload(res);
-      rawText = payload.rawText;
-      json = payload.json;
-    } finally {
-      guard.dispose();
-    }
-    if (!res.ok) {
-      throw new LlmClassifiedError(
-        classifyLlmError({
-          statusCode: res.status,
-          message: rawText,
-          retryAfterHeader: res.headers.get('retry-after'),
-        }),
+    const collected: DiscoveredModel[] = [];
+    const seenTokens = new Set<string>();
+    let nextPageToken: string | undefined;
+
+    for (let page = 0; page < 10; page += 1) {
+      const queryParams = nextPageToken ? { pageToken: nextPageToken } : undefined;
+      const { response: res, guard } = await safeLlmFetch(
+        base,
+        '/models',
+        queryParams,
+        { method: 'GET', headers },
+        { isLocal: Boolean(provider.isLocal) },
+        provider.ttfbTimeoutMs,
+        signal,
+        this.options,
       );
+      let rawText: string;
+      let json: Record<string, unknown> | null;
+      try {
+        const payload = await readResponsePayload(res);
+        rawText = payload.rawText;
+        json = payload.json;
+      } finally {
+        guard.dispose();
+      }
+      if (!res.ok) {
+        throw new LlmClassifiedError(
+          classifyLlmError({
+            statusCode: res.status,
+            message: rawText,
+            retryAfterHeader: res.headers.get('retry-after'),
+          }),
+        );
+      }
+      const items = (json?.models as Array<{
+        name?: string;
+        displayName?: string;
+        inputTokenLimit?: number;
+      }> | undefined) ?? [];
+      for (const m of items) {
+        if (typeof m?.name !== 'string' || !m.name.trim()) continue;
+        const modelId = m.name.trim().replace(/^models\//, '');
+        collected.push({
+          modelId,
+          displayName: m.displayName?.trim() || modelId,
+          contextWindow:
+            typeof m.inputTokenLimit === 'number' ? m.inputTokenLimit : undefined,
+        });
+      }
+      const token = typeof json?.nextPageToken === 'string' ? json.nextPageToken.trim() : '';
+      if (!token || seenTokens.has(token)) break;
+      seenTokens.add(token);
+      nextPageToken = token;
     }
-    const items = (json?.models as Array<{
-      name?: string;
-      displayName?: string;
-      inputTokenLimit?: number;
-    }> | undefined) ?? [];
-    return dedupeDiscoveredModels(
-      items
-        .filter((m): m is { name: string; displayName?: string; inputTokenLimit?: number } =>
-          typeof m?.name === 'string' && m.name.trim().length > 0,
-        )
-        .map((m) => {
-          const modelId = m.name.trim().replace(/^models\//, '');
-          return {
-            modelId,
-            displayName: m.displayName?.trim() || modelId,
-            contextWindow:
-              typeof m.inputTokenLimit === 'number' ? m.inputTokenLimit : undefined,
-          };
-        }),
-    );
+    return dedupeDiscoveredModels(collected);
   }
 
   async testConnection(candidate: LlmCandidate, signal: AbortSignal) {
@@ -2096,45 +2126,56 @@ export class AnthropicNativeAdapter implements LlmAdapter {
     );
 
     const modelsPath = base.endsWith('/v1') ? '/models' : '/v1/models';
-    const { response: res, guard } = await safeLlmFetch(
-      base,
-      modelsPath,
-      undefined,
-      { method: 'GET', headers },
-      { isLocal: Boolean(provider.isLocal) },
-      provider.ttfbTimeoutMs,
-      signal,
-      this.options,
-    );
-    let rawText: string;
-    let json: Record<string, unknown> | null;
-    try {
-      const payload = await readResponsePayload(res);
-      rawText = payload.rawText;
-      json = payload.json;
-    } finally {
-      guard.dispose();
-    }
-    if (!res.ok) {
-      throw new LlmClassifiedError(
-        classifyLlmError({
-          statusCode: res.status,
-          message: rawText,
-          retryAfterHeader: res.headers.get('retry-after'),
-        }),
+    const collected: DiscoveredModel[] = [];
+    const seenCursors = new Set<string>();
+    let afterId: string | undefined;
+
+    for (let page = 0; page < 10; page += 1) {
+      const queryParams = afterId ? { after_id: afterId } : undefined;
+      const { response: res, guard } = await safeLlmFetch(
+        base,
+        modelsPath,
+        queryParams,
+        { method: 'GET', headers },
+        { isLocal: Boolean(provider.isLocal) },
+        provider.ttfbTimeoutMs,
+        signal,
+        this.options,
       );
+      let rawText: string;
+      let json: Record<string, unknown> | null;
+      try {
+        const payload = await readResponsePayload(res);
+        rawText = payload.rawText;
+        json = payload.json;
+      } finally {
+        guard.dispose();
+      }
+      if (!res.ok) {
+        throw new LlmClassifiedError(
+          classifyLlmError({
+            statusCode: res.status,
+            message: rawText,
+            retryAfterHeader: res.headers.get('retry-after'),
+          }),
+        );
+      }
+      const items = (json?.data as Array<{ id?: string; display_name?: string }> | undefined) ?? [];
+      for (const item of items) {
+        if (typeof item?.id !== 'string' || !item.id.trim()) continue;
+        const id = item.id.trim();
+        collected.push({
+          modelId: id,
+          displayName: item.display_name?.trim() || id,
+        });
+      }
+      const hasMore = json?.has_more === true;
+      const lastId = typeof json?.last_id === 'string' ? json.last_id.trim() : '';
+      if (!hasMore || !lastId || seenCursors.has(lastId)) break;
+      seenCursors.add(lastId);
+      afterId = lastId;
     }
-    const items = (json?.data as Array<{ id?: string; display_name?: string }> | undefined) ?? [];
-    return dedupeDiscoveredModels(
-      items
-        .filter((item): item is { id: string; display_name?: string } =>
-          typeof item?.id === 'string' && item.id.trim().length > 0,
-        )
-        .map((item) => ({
-          modelId: item.id.trim(),
-          displayName: item.display_name?.trim() || item.id.trim(),
-        })),
-    );
+    return dedupeDiscoveredModels(collected);
   }
 
   async testConnection(candidate: LlmCandidate, signal: AbortSignal) {

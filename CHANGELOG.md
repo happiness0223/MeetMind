@@ -2,6 +2,28 @@
 
 本文件记录 MeetMind 的版本迭代与重要修复。
 
+## [0.1.4] - 2026-12-31
+
+重构外部 API 模型拉取与选择交互体验：彻底消除 OpenRouter 等多模型提供商的列表截断，新增仿原生居中「选择模型」搜索多选弹窗，并将提供商下拉选择升级为防裁切可搜索浮层。
+
+### Added
+- **新增「选择模型」居中搜索多选弹窗**（`src/renderer/src/pages/settings/ModelPickerModal.tsx`、`src/shared/utils/model-picker.ts`、`src/renderer/src/styles/settings.css`）：
+  - 在「新增提供商」与「编辑已有提供商」点击「获取可用模型」后，自动弹出居中多选弹窗（支持 `Esc` / 遮罩关闭与明暗双主题）。
+  - 支持大小写不敏感、多关键词空格分词实时筛选（如 `free`、`gemma 31b`、`claude sonnet`）与一键清空。
+  - 「全选 / 取消全选」仅作用于当前筛选切片，不冲掉筛选范围外已勾选模型；新增「仅看已选」快速核对与上下文窗口标签（如 `128K` / `200K`）。
+  - 已有提供商点击「更新列表」自动同步增量添加与取消勾选移除；已拉取过模型时可直接点击「选择模型 (总数)」免重复请求重开弹窗。
+- **升级提供商下拉选择器**（`src/renderer/src/components/ui/SelectMenu.tsx`、`src/renderer/src/styles/primitives.css`、`src/renderer/src/pages/settings/ModelsTab.tsx`）：
+  - `SelectMenu` 迁移为 `document.body` Portal + `fixed` 视口自适应定位，不再被设置弹窗滚动容器裁切，空间不足自动上翻。
+  - 新增 `searchable` 顶部快捷搜索与 `compactSublabel` 单行紧凑排版；第三方提供商按「国内直连 / 国际与聚合 / 本地免 Key」分组并按字母排序。
+
+### Fixed
+- **消除多模型提供商列表截断与元数据丢失**（`src/renderer/src/pages/settings/ModelsTab.tsx`、`src/main/llm/router.ts`）：
+  - 移除前端 `.slice(0, 40)` 与 `.slice(0, 32)` 硬截断，保留完整 `DiscoveredModel`（`displayName`、`contextWindow`、`supportsVision`）元数据写入模型配置；为已选模型容器增加限高滚动。
+  - 补齐 `GeminiNativeAdapter.listModels`（`nextPageToken`）与 `AnthropicNativeAdapter.listModels`（`has_more` + `last_id`）多页拉取循环，并在 OpenAI 兼容列表解析中自动识别 OpenRouter 的视觉能力字段。
+
+### Tests
+- 新增 `tests/model-picker.test.ts`（3 项），覆盖多词筛选、仅看已选与筛选切片内全选/取消全选隔离（全量 31 个测试文件 / 234 项用例全部通过，`tsc --noEmit` 与 `electron-vite build` 零错误）。
+
 ## [0.1.3] - 2026-12-31
 
 完成代码审查高优先级工程加固：打通 Lite 版模型预签名重定向下载并固化全部本地模型 SHA-256 校验，消除 ONNX Worker / FFmpeg 导入 / `WavWriter` 并发与资源释放隐患，收紧 `storageRoot` 写边界并清理遗留安全死代码。

@@ -12,13 +12,14 @@ import type {
   LocalModelStatusView,
   ModelDownloadMirror,
 } from '@shared/types/asr';
-import type { LlmModelView, LlmProtocol, LlmProviderView } from '@shared/types/llm';
+import type { DiscoveredModel, LlmModelView, LlmProtocol, LlmProviderView } from '@shared/types/llm';
 import { useApp } from '../../context/AppContext';
 import { useSettings } from '../../context/SettingsContext';
 import { Button } from '../../components/ui/Button';
 import { SegmentedControl } from '../../components/ui/SegmentedControl';
 import { SelectMenu, type SelectMenuOption } from '../../components/ui/SelectMenu';
 import { Switch } from '../../components/ui/Switch';
+import { ModelPickerModal } from './ModelPickerModal';
 
 type AddCardMode = 'preset' | 'custom';
 
@@ -149,7 +150,13 @@ export function ModelsTab() {
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [inlineModelDraft, setInlineModelDraft] = useState('');
   const [expandedModelOptionId, setExpandedModelOptionId] = useState<string | null>(null);
-  const [fetchedForProvider, setFetchedForProvider] = useState<Record<string, string[]>>({});
+  const [fetchedForProvider, setFetchedForProvider] = useState<Record<string, DiscoveredModel[]>>({});
+  const [pickerState, setPickerState] = useState<
+    | null
+    | { mode: 'draft'; providerName: string }
+    | { mode: 'existing'; providerId: string; providerName: string }
+  >(null);
+  const [pickerSaving, setPickerSaving] = useState(false);
 
   // Single soft-gray DSH inline Add Provider card (collapsed by default)
   const [addCardOpen, setAddCardOpen] = useState(false);
@@ -163,7 +170,7 @@ export function ModelsTab() {
   const [draftApiKey, setDraftApiKey] = useState('');
   const [draftKeyVisible, setDraftKeyVisible] = useState(false);
   const [draftModels, setDraftModels] = useState<string[]>([]);
-  const [draftFetchedModels, setDraftFetchedModels] = useState<string[]>([]);
+  const [draftFetchedModels, setDraftFetchedModels] = useState<DiscoveredModel[]>([]);
   const [draftAddModelOpen, setDraftAddModelOpen] = useState(false);
   const [draftNewModelId, setDraftNewModelId] = useState('');
   const [draftAdvancedOpen, setDraftAdvancedOpen] = useState(false);
@@ -192,15 +199,28 @@ export function ModelsTab() {
   }, [asrSettings.glossaryTerms]);
 
   const selectedPreset = useMemo(() => findProviderPreset(presetKey), [presetKey]);
-  const presetOptions: SelectMenuOption[] = useMemo(
-    () =>
-      THIRD_PARTY_PRESETS.map((p) => ({
-        value: p.presetKey,
-        label: p.presetKey,
-        sublabel: p.name,
-      })),
-    [],
-  );
+  const presetOptions: SelectMenuOption[] = useMemo(() => {
+    const regionOrder: Array<{ region: 'cn' | 'global' | 'local'; group: string }> = [
+      { region: 'cn', group: '国内直连' },
+      { region: 'global', group: '国际与聚合' },
+      { region: 'local', group: '本地免 Key' },
+    ];
+    const out: SelectMenuOption[] = [];
+    for (const { region, group } of regionOrder) {
+      const items = THIRD_PARTY_PRESETS.filter((p) => p.region === region).sort((a, b) =>
+        a.presetKey.localeCompare(b.presetKey),
+      );
+      for (const p of items) {
+        out.push({
+          value: p.presetKey,
+          label: p.presetKey,
+          sublabel: p.name,
+          group,
+        });
+      }
+    }
+    return out;
+  }, []);
 
   const defaultModelRowId = fallbackChain[0]?.modelRowId ?? null;
 
@@ -274,19 +294,13 @@ export function ModelsTab() {
         },
       });
       if (res.ok && res.models.length > 0) {
-        const ids = res.models.map((m) => m.modelId);
-        setDraftFetchedModels(ids);
-        if (draftModels.length === 0) {
-          const suggestedIds = selectedPreset?.suggestedModels.map((m) => m.modelId) ?? [];
-          const recommended =
-            ids.find((id) => suggestedIds.includes(id)) ??
-            ids.find((id) => /flash|chat|mini|sonnet/i.test(id)) ??
-            ids[0];
-          if (recommended) {
-            setDraftModels([recommended]);
-          }
-        }
-        pushToast(`已获取 ${ids.length} 个可用模型`, 'ok');
+        setDraftFetchedModels(res.models);
+        const providerLabel =
+          addMode === 'preset'
+            ? selectedPreset?.name || presetKey
+            : customName.trim() || customId.trim() || '自定义 API';
+        setPickerState({ mode: 'draft', providerName: providerLabel });
+        pushToast(`已获取 ${res.models.length} 个可用模型`, 'ok');
       } else {
         pushToast(res.error || '未返回可用模型列表，请手动添加', 'warn');
       }
@@ -339,7 +353,7 @@ export function ModelsTab() {
       draftModels.length > 0
         ? draftModels
         : draftFetchedModels.length > 0
-          ? [draftFetchedModels[0]]
+          ? [draftFetchedModels[0].modelId]
           : isPreset
             ? (selectedPreset?.suggestedModels.map((m) => m.modelId).filter(Boolean) ?? [])
             : [];
@@ -365,16 +379,18 @@ export function ModelsTab() {
       });
 
       if (chosenModels.length > 0) {
+        const discoveredById = new Map(draftFetchedModels.map((m) => [m.modelId, m]));
         await window.meetmind.batchUpsertLlmModels(
           saved.id,
           chosenModels.map((modelId) => {
             const sug = selectedPreset?.suggestedModels.find((s) => s.modelId === modelId);
+            const disc = discoveredById.get(modelId);
             return {
               modelId,
-              displayName: sug?.displayName || modelId,
-              contextWindow: sug?.contextWindow ?? 65_536,
+              displayName: sug?.displayName || disc?.displayName || modelId,
+              contextWindow: sug?.contextWindow ?? disc?.contextWindow ?? 65_536,
               maxOutputTokens: sug?.maxOutputTokens ?? 4_096,
-              supportsVision: sug?.supportsVision ?? false,
+              supportsVision: sug?.supportsVision ?? disc?.supportsVision ?? false,
               isReasoning: sug?.isReasoning ?? false,
               isEnabled: true,
             };
@@ -474,9 +490,14 @@ export function ModelsTab() {
       if (res.ok && res.models.length > 0) {
         setFetchedForProvider((prev) => ({
           ...prev,
-          [provider.id]: res.models.map((m) => m.modelId),
+          [provider.id]: res.models,
         }));
-        pushToast(`已拉取 ${res.models.length} 个模型`, 'ok');
+        setPickerState({
+          mode: 'existing',
+          providerId: provider.id,
+          providerName: provider.name,
+        });
+        pushToast(`已获取 ${res.models.length} 个可用模型`, 'ok');
       } else {
         pushToast(res.error || '未获取到模型列表', 'warn');
       }
@@ -484,6 +505,59 @@ export function ModelsTab() {
       pushToast(err instanceof Error ? err.message : '拉取失败', 'danger');
     } finally {
       setEditBusy(null);
+    }
+  };
+
+  const handleConfirmModelPicker = async (selectedIds: string[]) => {
+    if (!pickerState) return;
+    if (pickerState.mode === 'draft') {
+      setDraftModels(selectedIds);
+      setPickerState(null);
+      return;
+    }
+    if (!window.meetmind) return;
+    const provider = llmProviders.find((p) => p.id === pickerState.providerId);
+    const existingModels = modelsByProvider.get(pickerState.providerId) ?? [];
+    const existingById = new Map(existingModels.map((m) => [m.modelId, m]));
+    const discoveredById = new Map(
+      (fetchedForProvider[pickerState.providerId] ?? []).map((m) => [m.modelId, m]),
+    );
+    const preset = provider?.presetKey ? findProviderPreset(provider.presetKey) : undefined;
+    const selectedSet = new Set(selectedIds);
+
+    const toAdd = selectedIds.filter((id) => !existingById.has(id));
+    const toRemove = existingModels.filter((m) => !selectedSet.has(m.modelId));
+
+    setPickerSaving(true);
+    try {
+      if (toAdd.length > 0) {
+        await window.meetmind.batchUpsertLlmModels(
+          pickerState.providerId,
+          toAdd.map((modelId) => {
+            const sug = preset?.suggestedModels.find((s) => s.modelId === modelId);
+            const disc = discoveredById.get(modelId);
+            return {
+              modelId,
+              displayName: sug?.displayName || disc?.displayName || modelId,
+              contextWindow: sug?.contextWindow ?? disc?.contextWindow ?? 65_536,
+              maxOutputTokens: sug?.maxOutputTokens ?? 4_096,
+              supportsVision: sug?.supportsVision ?? disc?.supportsVision ?? false,
+              isReasoning: sug?.isReasoning ?? false,
+              isEnabled: true,
+            };
+          }),
+        );
+      }
+      for (const row of toRemove) {
+        await window.meetmind.deleteLlmModel(row.id);
+      }
+      await refreshAiAndAsr();
+      setPickerState(null);
+      pushToast(`已更新模型列表（共 ${selectedIds.length} 个模型）`, 'ok');
+    } catch (err) {
+      pushToast(err instanceof Error ? `更新模型列表失败：${err.message}` : '更新模型列表失败', 'danger');
+    } finally {
+      setPickerSaving(false);
     }
   };
 
@@ -697,6 +771,38 @@ export function ModelsTab() {
     );
   };
 
+  const pickerModels: DiscoveredModel[] = useMemo(() => {
+    if (!pickerState) return [];
+    const byId = new Map<string, DiscoveredModel>();
+    if (pickerState.mode === 'draft') {
+      for (const m of draftFetchedModels) byId.set(m.modelId, m);
+      for (const id of draftModels) {
+        if (!byId.has(id)) byId.set(id, { modelId: id, displayName: id });
+      }
+    } else {
+      for (const m of fetchedForProvider[pickerState.providerId] ?? []) {
+        byId.set(m.modelId, m);
+      }
+      for (const m of modelsByProvider.get(pickerState.providerId) ?? []) {
+        if (!byId.has(m.modelId)) {
+          byId.set(m.modelId, {
+            modelId: m.modelId,
+            displayName: m.displayName || m.modelId,
+            contextWindow: m.contextWindow,
+            supportsVision: m.supportsVision,
+          });
+        }
+      }
+    }
+    return Array.from(byId.values());
+  }, [pickerState, draftFetchedModels, draftModels, fetchedForProvider, modelsByProvider]);
+
+  const pickerInitialSelectedIds: string[] = useMemo(() => {
+    if (!pickerState) return [];
+    if (pickerState.mode === 'draft') return draftModels;
+    return (modelsByProvider.get(pickerState.providerId) ?? []).map((m) => m.modelId);
+  }, [pickerState, draftModels, modelsByProvider]);
+
   return (
     <div>
       <div className="flat-section">
@@ -799,7 +905,9 @@ export function ModelsTab() {
                       )}
 
                       <div className="row-between">
-                        <span className="small muted">已启用模型</span>
+                        <span className="small muted">
+                          已启用模型{pModels.length > 0 ? ` (${pModels.length})` : ''}
+                        </span>
                         <div className="btn-row">
                           <Button
                             variant="secondary"
@@ -809,6 +917,22 @@ export function ModelsTab() {
                           >
                             测试连接
                           </Button>
+                          {fetchedList.length > 0 && (
+                            <Button
+                              variant="secondary"
+                              size="xs"
+                              disabled={editBusy !== null}
+                              onClick={() =>
+                                setPickerState({
+                                  mode: 'existing',
+                                  providerId: provider.id,
+                                  providerName: provider.name,
+                                })
+                              }
+                            >
+                              选择模型 ({fetchedList.length})
+                            </Button>
+                          )}
                           <Button
                             variant="secondary"
                             size="xs"
@@ -823,7 +947,7 @@ export function ModelsTab() {
                         </div>
                       </div>
 
-                      <div>
+                      <div className="provider-models-scroll">
                         {pModels.map((m) => {
                           const isDefault = m.id === defaultModelRowId;
                           const optOpen = expandedModelOptionId === m.id;
@@ -901,28 +1025,7 @@ export function ModelsTab() {
                         })}
                       </div>
 
-                      {fetchedList.length > 0 && (
-                        <div className="dsh-model-dropzone">
-                          {fetchedList.slice(0, 40).map((id) => {
-                            const exists = pModels.some((m) => m.modelId === id);
-                            return (
-                              <span
-                                key={id}
-                                className={`dsh-model-chip ${exists ? 'is-selected' : ''}`}
-                              >
-                                <button
-                                  type="button"
-                                  className="dsh-model-chip-btn"
-                                  disabled={exists}
-                                  onClick={() => void handleAddInlineModel(provider.id, id)}
-                                >
-                                  <span>{exists ? `✓ ${id}` : `+ ${id}`}</span>
-                                </button>
-                              </span>
-                            );
-                          })}
-                        </div>
-                      )}
+
 
                       <div className="mm-input-group">
                         <input
@@ -1036,6 +1139,9 @@ export function ModelsTab() {
                   value={presetKey}
                   options={presetOptions}
                   fullWidth
+                  searchable
+                  searchPlaceholder="搜索提供商（如 openrouter、deepseek、智谱）"
+                  compactSublabel
                   ariaLabel="选择提供商"
                   onChange={(nextKey) => {
                     setPresetKey(nextKey);
@@ -1164,28 +1270,48 @@ export function ModelsTab() {
                   <span className="small muted">({draftModels.length})</span>
                 )}
               </button>
-              <Button
-                variant="secondary"
-                size="xs"
-                disabled={draftBusy !== null}
-                onClick={() => {
-                  setDraftModelsOpen(true);
-                  void handleFetchDraftModels();
-                }}
-              >
-                {draftBusy === 'fetch' && <Loader2 size={11} className="spin" />}
-                获取可用模型
-              </Button>
+              <div className="btn-row">
+                {draftFetchedModels.length > 0 && (
+                  <Button
+                    variant="secondary"
+                    size="xs"
+                    disabled={draftBusy !== null}
+                    onClick={() => {
+                      const providerLabel =
+                        addMode === 'preset'
+                          ? selectedPreset?.name || presetKey
+                          : customName.trim() || customId.trim() || '自定义 API';
+                      setPickerState({ mode: 'draft', providerName: providerLabel });
+                    }}
+                  >
+                    选择模型 ({draftFetchedModels.length})
+                  </Button>
+                )}
+                <Button
+                  variant="secondary"
+                  size="xs"
+                  disabled={draftBusy !== null}
+                  onClick={() => {
+                    setDraftModelsOpen(true);
+                    void handleFetchDraftModels();
+                  }}
+                >
+                  {draftBusy === 'fetch' && <Loader2 size={11} className="spin" />}
+                  获取可用模型
+                </Button>
+              </div>
             </div>
 
             {draftModelsOpen && (
               <>
                 <div className="dsh-model-dropzone">
-                  {draftModels.length === 0 && draftFetchedModels.length === 0 ? (
+                  {draftModels.length === 0 ? (
                     <span>
-                      {addMode === 'preset'
-                        ? '正在使用内置目录的推荐模型；挑选或添加模型后，只提供列表中的模型'
-                        : '点击「获取可用模型」或手动添加模型 ID'}
+                      {draftFetchedModels.length > 0
+                        ? `已拉取 ${draftFetchedModels.length} 个可用模型，点击「选择模型」勾选需要启用的模型`
+                        : addMode === 'preset'
+                          ? '正在使用内置目录的推荐模型；挑选或添加模型后，只提供列表中的模型'
+                          : '点击「获取可用模型」或手动添加模型 ID'}
                     </span>
                   ) : (
                     <>
@@ -1202,20 +1328,15 @@ export function ModelsTab() {
                           </button>
                         </span>
                       ))}
-                      {draftFetchedModels
-                        .filter((id) => !draftModels.includes(id))
-                        .slice(0, 32)
-                        .map((id) => (
-                          <span key={id} className="dsh-model-chip">
-                            <button
-                              type="button"
-                              className="dsh-model-chip-btn"
-                              onClick={() => toggleDraftModel(id)}
-                            >
-                              + {id}
-                            </button>
-                          </span>
-                        ))}
+                      {draftModels.length > 3 && (
+                        <button
+                          type="button"
+                          className="mm-btn-link"
+                          onClick={() => setDraftModels([])}
+                        >
+                          清空
+                        </button>
+                      )}
                     </>
                   )}
                 </div>
@@ -1931,6 +2052,18 @@ export function ModelsTab() {
           )}
         </div>
       </div>
+
+      <ModelPickerModal
+        open={pickerState !== null}
+        providerName={pickerState?.providerName}
+        models={pickerModels}
+        initialSelectedIds={pickerInitialSelectedIds}
+        busy={pickerSaving}
+        onClose={() => {
+          if (!pickerSaving) setPickerState(null);
+        }}
+        onConfirm={handleConfirmModelPicker}
+      />
     </div>
   );
 }
