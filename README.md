@@ -116,8 +116,8 @@ MeetMind 的思路很简单：**把录制、离线语音转写、说话人声纹
 
 | 安装包 | 体积 | 内置模型 | 适用场景 |
 | :--- | :---: | :--- | :--- |
-| **`MeetMind-0.1.0-arm64.dmg`**（全量离线版） | **331 MB** | 全部 4 个 ONNX 模型（SenseVoice + CAM++ + Pyannote + Silero VAD） | 下载即用，纯离线开箱转写，无需二次下载 |
-| **`MeetMind-0.1.0-arm64-lite.dmg`**（轻量版） | **152 MB** | 仅 `silero_vad.onnx`（632 KB） | 安装包更小，可在「设置 → 模型」中走 ModelScope / HF-Mirror 按需下载 |
+| **`MeetMind-0.1.1-arm64.dmg`**（全量离线版） | **331 MB** | 全部 4 个 ONNX 模型（SenseVoice + CAM++ + Pyannote + Silero VAD） | 下载即用，纯离线开箱转写，无需二次下载 |
+| **`MeetMind-0.1.1-arm64-lite.dmg`**（轻量版） | **153 MB** | 仅 `silero_vad.onnx`（632 KB） | 安装包更小，可在「设置 → 模型」中走 ModelScope / HF-Mirror 按需下载 |
 
 > [!TIP]
 > **首次打开提示（未签名构建）**：如当前 Release 尚未配置 Apple Developer 公证签名，macOS 首次双击可能会提示“已损坏，无法打开”。将应用拖入「应用程序」后，在终端执行以下命令移除隔离属性即可正常打开：
@@ -163,13 +163,13 @@ pnpm dev                                 # 启动开发模式（首次自动编�
 pnpm ensure:env                          # 检查/补齐 Electron 与原生助手
 node scripts/ensure-dev-env.mjs --check  # 只读检测 Electron / Helper / FFmpeg / 4 个离线模型
 pnpm typecheck                           # Node + Web 双端 TypeScript 类型检查
-pnpm test                                # 运行 Vitest 单元测试（29 个测试文件 / 220 项用例）
+pnpm test                                # 运行 Vitest 单元测试（29 个测试文件 / 223 项用例）
 pnpm build                               # 构建 main / preload / renderer
 pnpm build:macos-helper                  # release 编译 Swift 6 采集助手并写入 resources/bin/
 pnpm pack:mac                            # 输出未封装 .app 目录（全量版）
 pnpm pack:mac:lite                       # 输出未封装 .app 目录（轻量版）
-pnpm dist:mac                            # 打包 macOS 全量离线 DMG（MeetMind-0.1.0-arm64.dmg）
-pnpm dist:mac:lite                       # 打包 macOS 轻量 DMG（MeetMind-0.1.0-arm64-lite.dmg）
+pnpm dist:mac                            # 打包 macOS 全量离线 DMG（MeetMind-0.1.1-arm64.dmg）
+pnpm dist:mac:lite                       # 打包 macOS 轻量 DMG（MeetMind-0.1.1-arm64-lite.dmg）
 ```
 
 ## 环境变量
